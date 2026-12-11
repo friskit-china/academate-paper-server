@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -20,7 +21,7 @@ from app.infrastructure.latex.render_context import (
     without_tex_distribution_shadows,
 )
 
-TABLE_RENDERER_VERSION = "latex-image-v2.17"
+TABLE_RENDERER_VERSION = "latex-image-v2.18"
 LATEX_BLOCK_RENDERER_VERSION = "latex-block-image-v1"
 TABLE_RENDER_MAX_ASSET_COUNT = 32
 TABLE_RENDER_MAX_ASSET_BYTES = 25_000_000
@@ -28,8 +29,9 @@ TABLE_RASTER_DPI = 300
 
 # These generations can contain a visible, content-addressed asset that is still incompatible
 # with the current output contract.  v2.16 allowed paper-level review rulers to become part of a
-# table SVG, so a geometry-presence check alone cannot safely preserve it during startup recovery.
-INCOMPATIBLE_TABLE_RENDERER_VERSIONS = frozenset({"latex-image-v2.16"})
+# table SVG, and v2.17 converted glyphs into unhinted path outlines (--no-fonts) that alias
+# heavily at table text sizes; v2.18 embeds native WOFF2 font subsets for crisp text rendering.
+INCOMPATIBLE_TABLE_RENDERER_VERSIONS = frozenset({"latex-image-v2.16", "latex-image-v2.17"})
 
 _COMPLEX_FEATURES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("spanning cells", re.compile(r"\\(?:multirow|multicolumn)\b")),
@@ -122,6 +124,8 @@ class TableRenderArtifact:
     extension: str
     compiler: str
     render_context: dict[str, Any] = field(default_factory=dict)
+    width_points: float | None = None
+    height_points: float | None = None
 
 
 _VISIBLE_SVG_ELEMENTS = {
@@ -136,6 +140,56 @@ _VISIBLE_SVG_ELEMENTS = {
     "text",
     "use",
 }
+
+_SVG_ROOT_RESPONSIVE_CSS = b"svg:root{width:100%;height:100%;display:block;}"
+
+
+def table_svg_dimensions(content: bytes) -> tuple[float, float] | None:
+    """Extract positive (width, height) from an SVG viewBox in points/user units."""
+    head = content[:2048].decode("utf-8", errors="ignore")
+    match = re.search(r"""viewBox\s*=\s*['"]([^'"]+)['"]""", head)
+    if match is None:
+        return None
+    parts = match.group(1).replace(",", " ").split()
+    if len(parts) != 4:
+        return None
+    try:
+        width = float(parts[2])
+        height = float(parts[3])
+    except ValueError:
+        return None
+    if not (math.isfinite(width) and math.isfinite(height) and width > 0 and height > 0):
+        return None
+    return width, height
+
+
+def _normalize_rendered_svg(content: bytes) -> bytes:
+    """Normalize embedded WOFF2 MIME types and make the root SVG fill vector containers cleanly."""
+    normalized = content.replace(
+        b"data:application/x-font-woff2;base64,",
+        b"data:font/woff2;base64,",
+    )
+    if _SVG_ROOT_RESPONSIVE_CSS in normalized:
+        return normalized
+    cdata_match = re.search(rb"<style\b[^>]*>\s*<!\[CDATA\[", normalized, re.IGNORECASE)
+    if cdata_match is not None:
+        pos = cdata_match.end()
+        return normalized[:pos] + _SVG_ROOT_RESPONSIVE_CSS + b"\n" + normalized[pos:]
+    style_match = re.search(rb"<style\b[^>]*>", normalized, re.IGNORECASE)
+    if style_match is not None:
+        pos = style_match.end()
+        return normalized[:pos] + _SVG_ROOT_RESPONSIVE_CSS + b"\n" + normalized[pos:]
+    svg_open = re.search(rb"<svg\b[^>]*>", normalized, re.IGNORECASE)
+    if svg_open is not None:
+        pos = svg_open.end()
+        return (
+            normalized[:pos]
+            + b"\n<style type='text/css'>"
+            + _SVG_ROOT_RESPONSIVE_CSS
+            + b"</style>"
+            + normalized[pos:]
+        )
+    return normalized
 
 
 def _positive_svg_length(value: str | None) -> bool:
@@ -176,7 +230,7 @@ def _combine_svg_pages(pages: list[bytes]) -> bytes:
     """Stack compiler-produced SVG pages into one safe, vertically flowing asset."""
 
     if len(pages) == 1:
-        return pages[0]
+        return _normalize_rendered_svg(pages[0])
     parsed: list[tuple[ET.Element, tuple[float, float, float, float]]] = []
     for content in pages:
         root = ET.fromstring(content)
@@ -200,11 +254,31 @@ def _combine_svg_pages(pages: list[bytes]) -> bytes:
     offset = 0.0
     for page_index, (root, view_box) in enumerate(parsed, start=1):
         id_map: dict[str, str] = {}
+        page_prefix = f"p{page_index}-"
         for element in root.iter():
             identifier = element.attrib.get("id")
             if identifier:
                 id_map[identifier] = f"page{page_index}-{identifier}"
                 element.attrib["id"] = id_map[identifier]
+            if element.tag.rsplit("}", 1)[-1] == "style" and element.text:
+                rewritten_css = re.sub(
+                    r"font-family\s*:\s*(['\"]?)([^;}\s'\"]+)\1",
+                    rf"font-family:\1{page_prefix}\2\1",
+                    element.text,
+                )
+                rewritten_css = re.sub(
+                    r"(?<![A-Za-z0-9_-])\.f(\d+)\b",
+                    rf".{page_prefix}f\1",
+                    rewritten_css,
+                )
+                element.text = rewritten_css
+            class_attr = element.attrib.get("class")
+            if class_attr:
+                tokens = [
+                    f"{page_prefix}{token}" if re.fullmatch(r"f\d+", token) else token
+                    for token in class_attr.split()
+                ]
+                element.attrib["class"] = " ".join(tokens)
         for element in root.iter():
             for attribute, value in tuple(element.attrib.items()):
                 rewritten = value
@@ -227,7 +301,7 @@ def _combine_svg_pages(pages: list[bytes]) -> bytes:
         )
         nested.extend(list(root))
         offset += view_box[3]
-    return ET.tostring(combined, encoding="utf-8")
+    return _normalize_rendered_svg(ET.tostring(combined, encoding="utf-8"))
 
 
 def table_png_has_visible_geometry(content: bytes) -> bool:
@@ -712,7 +786,7 @@ class LatexTableRenderer:
                         [
                             self.dvisvgm_command,
                             "--bbox=min",
-                            "--no-fonts",
+                            "--font-format=woff2",
                             "--page=1-",
                             "--output=table-%p.svg",
                             output_path.name,
@@ -727,6 +801,28 @@ class LatexTableRenderer:
                         workdir.glob("table-*.svg"),
                         key=lambda path: int(path.stem.rsplit("-", 1)[-1]),
                     )
+                    if conversion_result.returncode != 0 or not svg_paths:
+                        for stale in svg_paths:
+                            stale.unlink(missing_ok=True)
+                        conversion_result = subprocess.run(
+                            [
+                                self.dvisvgm_command,
+                                "--bbox=min",
+                                "--no-fonts",
+                                "--page=1-",
+                                "--output=table-%p.svg",
+                                output_path.name,
+                            ],
+                            cwd=workdir,
+                            env=environment,
+                            capture_output=True,
+                            check=False,
+                            timeout=self.timeout_seconds,
+                        )
+                        svg_paths = sorted(
+                            workdir.glob("table-*.svg"),
+                            key=lambda path: int(path.stem.rsplit("-", 1)[-1]),
+                        )
                     if conversion_result.returncode != 0 or not svg_paths:
                         log = (conversion_result.stdout + conversion_result.stderr).decode(
                             "utf-8", errors="replace"
@@ -914,15 +1010,27 @@ class LatexTableRenderer:
             PurePosixPath(path).suffix.lower() in _PDF_GRAPHICS_SUFFIXES
             for path in (assets or {})
         )
+        width_points: float | None = None
+        height_points: float | None = None
         if uses_pdf_output:
             if not table_png_has_visible_geometry(content):
                 raise TableRenderError("The rendered table did not produce a valid PNG image.")
         else:
-            lowered = content[:4096].lower()
-            if b"<svg" not in lowered or b"<script" in lowered or b"<foreignobject" in lowered:
+            lowered_head = content[:4096].lower()
+            lowered_all = content.lower()
+            if (
+                b"<svg" not in lowered_head
+                or b"<script" in lowered_all
+                or b"<foreignobject" in lowered_all
+            ):
                 raise TableRenderError("The rendered table did not produce a safe SVG document.")
-            if re.search(rb"(?:href|xlink:href)\s*=\s*['\"](?!#|data:)", content):
+            if re.search(rb"(?:href|xlink:href)\s*=\s*['\"](?!#|data:)", content) or re.search(
+                rb"url\(\s*['\"]?(?!#|data:)", content, re.IGNORECASE
+            ):
                 raise TableRenderError("The rendered table SVG references an external asset.")
+            dimensions = table_svg_dimensions(content)
+            if dimensions is not None:
+                width_points, height_points = dimensions
         latex_label = Path(self.latex_command).name
         pdf_latex_label = Path(self.pdf_latex_command).name
         dvisvgm_label = Path(self.dvisvgm_command).name
@@ -946,4 +1054,6 @@ class LatexTableRenderer:
                 ),
                 "attempts": attempt_records,
             },
+            width_points=width_points,
+            height_points=height_points,
         )

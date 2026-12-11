@@ -37,6 +37,8 @@ class WorkerHeartbeat:
     task_capacity: int
     runtime_capabilities: tuple[ToolchainCapability, ...] = ()
     schema_version: int = WORKER_HEARTBEAT_SCHEMA_VERSION
+    started_at: datetime | None = None
+    last_work_at: datetime | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -45,6 +47,14 @@ class WorkerHeartbeat:
             raise ValueError("worker heartbeat instance_id must be a UUID") from error
         if self.observed_at.tzinfo is None or self.observed_at.utcoffset() is None:
             raise ValueError("worker heartbeat observed_at must be timezone-aware")
+        if self.started_at is not None and (
+            self.started_at.tzinfo is None or self.started_at.utcoffset() is None
+        ):
+            raise ValueError("worker heartbeat started_at must be timezone-aware")
+        if self.last_work_at is not None and (
+            self.last_work_at.tzinfo is None or self.last_work_at.utcoffset() is None
+        ):
+            raise ValueError("worker heartbeat last_work_at must be timezone-aware")
         if self.active_tasks < 0:
             raise ValueError("worker heartbeat active_tasks must not be negative")
         if self.task_capacity < 1:
@@ -62,7 +72,7 @@ class WorkerHeartbeat:
             raise ValueError("unsupported worker heartbeat schema version")
 
     def safe_summary(self) -> dict[str, object]:
-        return {
+        summary: dict[str, object] = {
             "schema_version": self.schema_version,
             "instance_id": self.instance_id,
             "state": self.state.value,
@@ -74,6 +84,11 @@ class WorkerHeartbeat:
                 capability.value for capability in self.runtime_capabilities
             ),
         }
+        if self.started_at is not None:
+            summary["started_at"] = self.started_at.isoformat()
+        if self.last_work_at is not None:
+            summary["last_work_at"] = self.last_work_at.isoformat()
+        return summary
 
 
 class StopRequest(Protocol):

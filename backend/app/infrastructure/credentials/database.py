@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import case, exists, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.domain.credentials import (
@@ -36,6 +36,10 @@ def _as_domain(model: UserLlmCredentialModel) -> EncryptedCredential:
         ),
         created_at=_as_utc(model.created_at),
         updated_at=_as_utc(model.updated_at),
+        display_name=model.display_name,
+        api_format=model.api_format or "openai_compatible",
+        thinking_effort=model.thinking_effort,
+        is_shared=bool(model.is_shared),
     )
 
 
@@ -53,8 +57,12 @@ def _assign_record(
     if record.user_id != credential.user_id:
         raise ValueError("Credential ownership cannot be changed.")
     record.provider = credential.provider
+    record.display_name = credential.display_name
+    record.api_format = credential.api_format
     record.api_base = credential.api_base
     record.model = credential.model
+    record.thinking_effort = credential.thinking_effort
+    record.is_shared = bool(credential.is_shared)
     record.ciphertext = credential.envelope.ciphertext
     record.nonce = credential.envelope.nonce
     record.encryption_algorithm = credential.envelope.algorithm
@@ -106,8 +114,14 @@ class DatabaseCredentialRepository:
         with self._session_factory() as session:
             records = session.scalars(
                 select(UserLlmCredentialModel)
-                .where(UserLlmCredentialModel.user_id == user_id)
+                .where(
+                    or_(
+                        UserLlmCredentialModel.user_id == user_id,
+                        UserLlmCredentialModel.is_shared.is_(True),
+                    )
+                )
                 .order_by(
+                    case((UserLlmCredentialModel.user_id == user_id, 0), else_=1),
                     UserLlmCredentialModel.updated_at.desc(),
                     UserLlmCredentialModel.id,
                 )
@@ -123,7 +137,10 @@ class DatabaseCredentialRepository:
             record = session.scalar(
                 select(UserLlmCredentialModel).where(
                     UserLlmCredentialModel.id == credential_id,
-                    UserLlmCredentialModel.user_id == user_id,
+                    or_(
+                        UserLlmCredentialModel.user_id == user_id,
+                        UserLlmCredentialModel.is_shared.is_(True),
+                    ),
                 )
             )
             return _as_domain(record) if record is not None else None
@@ -134,21 +151,29 @@ class DatabaseCredentialRepository:
         user_id: str,
         workspace_id: str,
     ) -> EncryptedCredential | None:
-        """Resolve a worker reference and current membership in one database statement."""
+        """Resolve a worker reference and current requester membership in one database statement."""
 
         with self._session_factory() as session:
-            record = session.scalar(
-                select(UserLlmCredentialModel)
-                .join(UserModel, UserModel.id == UserLlmCredentialModel.user_id)
+            requester_is_active_member = exists(
+                select(UserModel.id)
                 .join(
                     WorkspaceMembershipModel,
-                    WorkspaceMembershipModel.user_id == UserLlmCredentialModel.user_id,
+                    WorkspaceMembershipModel.user_id == UserModel.id,
                 )
                 .where(
-                    UserLlmCredentialModel.id == credential_id,
-                    UserLlmCredentialModel.user_id == user_id,
+                    UserModel.id == user_id,
                     UserModel.status == "ACTIVE",
                     WorkspaceMembershipModel.workspace_id == workspace_id,
+                )
+            )
+            record = session.scalar(
+                select(UserLlmCredentialModel).where(
+                    UserLlmCredentialModel.id == credential_id,
+                    or_(
+                        UserLlmCredentialModel.user_id == user_id,
+                        UserLlmCredentialModel.is_shared.is_(True),
+                    ),
+                    requester_is_active_member,
                 )
             )
             return _as_domain(record) if record is not None else None

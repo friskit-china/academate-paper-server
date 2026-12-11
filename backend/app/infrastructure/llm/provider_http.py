@@ -46,6 +46,45 @@ class ProviderContentFilter:
     level: str | None
 
 
+_INSUFFICIENT_BALANCE_CODES = frozenset(
+    {
+        "1112",  # Zhipu GLM: account arrears / disabled
+        "1113",  # Zhipu GLM: insufficient balance or no available resource pack
+        "insufficient_quota",
+        "insufficient_balance",
+        "insufficient_user_quota",
+        "billing_hard_limit_reached",
+        "billing_not_active",
+        "credit_balance_too_low",
+        "arrearage",
+        "allocationquota",
+        "exceeded_current_quota",
+        "payment_required",
+    }
+)
+
+_INSUFFICIENT_BALANCE_MESSAGE_HINTS = (
+    "余额不足",
+    "欠费",
+    "无可用资源包",
+    "资源包已耗尽",
+    "额度不足",
+    "配额不足",
+    "额度已用完",
+    "请充值",
+    "insufficient_quota",
+    "insufficient quota",
+    "insufficient balance",
+    "credit balance is too low",
+    "exceeded your current quota",
+    "billing hard limit",
+    "out of credits",
+    "not enough credits",
+    "payment required",
+    "arrearage",
+)
+
+
 @dataclass(frozen=True, slots=True)
 class ProviderHTTPDiagnostic:
     status_code: int
@@ -61,8 +100,41 @@ class ProviderHTTPDiagnostic:
         return self.provider_code == "1301"
 
     @property
+    def is_insufficient_balance(self) -> bool:
+        if self.status_code == 402:
+            return True
+        if self.provider_code and self.provider_code.strip().lower() in _INSUFFICIENT_BALANCE_CODES:
+            return True
+        if self.provider_type and self.provider_type.strip().lower() in _INSUFFICIENT_BALANCE_CODES:
+            return True
+        if self.provider_message:
+            lowered = self.provider_message.lower()
+            if any(hint in lowered for hint in _INSUFFICIENT_BALANCE_MESSAGE_HINTS):
+                return True
+        return False
+
+    @property
     def error_code(self) -> str:
         return self.provider_code or self.provider_type or f"http_{self.status_code}"
+
+
+def classify_provider_http_error(diagnostic: ProviderHTTPDiagnostic) -> tuple[str, bool]:
+    """Return canonical (error_type, retryable) separating balance exhaustion from rate limits."""
+
+    status_code = diagnostic.status_code
+    if diagnostic.is_content_safety_rejection:
+        return "CONTENT_REJECTED", False
+    if diagnostic.is_insufficient_balance:
+        return "INSUFFICIENT_BALANCE", False
+    if status_code in {401, 403}:
+        return "AUTHENTICATION", False
+    if status_code == 429:
+        return "RATE_LIMIT", True
+    if status_code >= 500:
+        return "PROVIDER_5XX", True
+    if status_code in {400, 404, 422}:
+        return "REQUEST_REJECTED", False
+    return "PROVIDER_HTTP", False
 
 
 def read_provider_http_error(
@@ -71,9 +143,13 @@ def read_provider_http_error(
 ) -> ProviderHTTPDiagnostic:
     """Extract bounded, user-safe diagnostics without retaining request secrets or prompts."""
     payload: object = {}
+    raw_text: str | None = None
     try:
         body = error.read(65_536)
-        payload = json.loads(body) if body else {}
+        if body:
+            decoded = body.decode("utf-8", errors="replace")
+            raw_text = _compact_text(decoded, limit=1_000)
+            payload = json.loads(decoded)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         payload = {}
 
@@ -90,6 +166,26 @@ def read_provider_http_error(
                 raw_provider_message,
                 max_chars=1_000,
             )
+    elif isinstance(details, str):
+        raw_provider_message = _compact_text(details, limit=1_000)
+        if raw_provider_message is not None:
+            provider_message = redact_task_error_message(raw_provider_message, max_chars=1_000)
+
+    if isinstance(payload, dict):
+        if provider_code is None:
+            provider_code = sanitize_provider_identifier(payload.get("code"), limit=128)
+        if provider_type is None:
+            provider_type = sanitize_provider_identifier(payload.get("type"), limit=128)
+        if provider_message is None:
+            fallback_msg = _compact_text(
+                payload.get("message") or payload.get("detail") or payload.get("msg"),
+                limit=1_000,
+            )
+            if fallback_msg is not None:
+                provider_message = redact_task_error_message(fallback_msg, max_chars=1_000)
+
+    if provider_message is None and raw_text is not None:
+        provider_message = redact_task_error_message(raw_text, max_chars=1_000)
 
     content_filter_payload: object = []
     if isinstance(payload, dict):
@@ -129,6 +225,8 @@ def read_provider_http_error(
 def provider_http_error_message(operation: str, diagnostic: ProviderHTTPDiagnostic) -> str:
     if diagnostic.is_content_safety_rejection:
         lead = f"{operation} was rejected by the provider's content safety policy"
+    elif diagnostic.is_insufficient_balance:
+        lead = f"{operation} failed due to insufficient provider balance or quota"
     else:
         lead = f"{operation} provider request failed"
     fields = [f"HTTP {diagnostic.status_code}", f"code={diagnostic.error_code}"]

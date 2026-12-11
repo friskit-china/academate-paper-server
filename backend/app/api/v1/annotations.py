@@ -351,6 +351,7 @@ def _enqueue_question(
     llm_credential = request_llm_task_credential(
         request,
         user_id=principal.user_id,
+        feature="qa",
         allow_unconfigured_environment=True,
     )
     assert llm_credential is not None

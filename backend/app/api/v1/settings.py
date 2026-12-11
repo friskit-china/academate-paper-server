@@ -3,6 +3,7 @@ from pydantic import BaseModel, Field
 
 from app.api.dependencies import require_request_permission, resolve_request_principal
 from app.api.llm_credentials import request_llm_task_credential
+from app.application.credentials import CredentialNotFoundError
 from app.application.paper_map_questions import (
     add_user_question,
     all_question_definitions,
@@ -13,12 +14,15 @@ from app.application.paper_map_questions import (
 from app.application.settings import (
     TRANSLATION_SYSTEM_PROMPT_MAX_LENGTH,
     TRANSLATION_SYSTEM_PROMPT_MIN_LENGTH,
+    LlmProviderRouting,
     get_automatic_ai_repair_enabled,
     get_automatic_translation_enabled,
+    get_llm_provider_routing,
     get_translation_system_prompt,
     reset_translation_system_prompt,
     save_automatic_ai_repair_enabled,
     save_automatic_translation_enabled,
+    save_llm_provider_routing,
     save_translation_system_prompt,
 )
 from app.domain.auth import Permission
@@ -38,13 +42,37 @@ class SettingsStatusResponse(BaseModel):
     llm_model: str | None
     repair_render_reasoning_effort: str
     translation_configured: bool
+    translation_provider: str | None = None
+    translation_model: str | None = None
     translation_target_language: str
     translation_max_attempts: int
     qa_configured: bool
+    qa_provider: str | None = None
+    qa_model: str | None = None
     qa_max_attempts: int
+    paper_map_provider: str | None = None
+    paper_map_model: str | None = None
+    render_repair_provider: str | None = None
+    render_repair_model: str | None = None
     translation_system_prompt: str
     automatic_ai_repair_enabled: bool
     automatic_translation_enabled: bool
+
+
+class LlmProviderRoutingResponse(BaseModel):
+    default_credential_id: str | None = None
+    translation_credential_id: str | None = None
+    qa_credential_id: str | None = None
+    paper_map_credential_id: str | None = None
+    render_repair_credential_id: str | None = None
+
+
+class LlmProviderRoutingUpdateRequest(BaseModel):
+    default_credential_id: str | None = None
+    translation_credential_id: str | None = None
+    qa_credential_id: str | None = None
+    paper_map_credential_id: str | None = None
+    render_repair_credential_id: str | None = None
 
 
 class AutomaticAiRepairUpdateRequest(BaseModel):
@@ -118,24 +146,70 @@ def _question_library_response(
 def settings_status(request: Request) -> SettingsStatusResponse:
     principal = require_request_permission(request, Permission.SETTINGS_READ)
     settings = request.app.state.settings
-    llm_credential = request_llm_task_credential(
+    default_credential = request_llm_task_credential(
         request,
         user_id=principal.user_id,
+        feature="default",
         required=False,
     )
+    translation_credential = request_llm_task_credential(
+        request,
+        user_id=principal.user_id,
+        feature="translation",
+        required=False,
+    )
+    qa_credential = request_llm_task_credential(
+        request,
+        user_id=principal.user_id,
+        feature="qa",
+        required=False,
+    )
+    paper_map_credential = request_llm_task_credential(
+        request,
+        user_id=principal.user_id,
+        feature="paper_map",
+        required=False,
+    )
+    render_repair_credential = request_llm_task_credential(
+        request,
+        user_id=principal.user_id,
+        feature="render_repair",
+        required=False,
+    )
+    primary_credential = default_credential or translation_credential or qa_credential
     with request.app.state.session_factory() as session:
         return SettingsStatusResponse(
             environment=settings.app_env,
             storage_backend=settings.storage_backend,
-            llm_configured=llm_credential is not None,
-            llm_provider=llm_credential.provider if llm_credential is not None else None,
-            llm_model=llm_credential.model if llm_credential is not None else None,
+            llm_configured=primary_credential is not None,
+            llm_provider=primary_credential.provider if primary_credential is not None else None,
+            llm_model=primary_credential.model if primary_credential is not None else None,
             repair_render_reasoning_effort=settings.repair_render_reasoning_effort,
-            translation_configured=llm_credential is not None,
+            translation_configured=translation_credential is not None,
+            translation_provider=(
+                translation_credential.provider if translation_credential is not None else None
+            ),
+            translation_model=(
+                translation_credential.model if translation_credential is not None else None
+            ),
             translation_target_language=settings.translation_target_language,
             translation_max_attempts=settings.translation_max_attempts,
-            qa_configured=llm_credential is not None,
+            qa_configured=qa_credential is not None,
+            qa_provider=qa_credential.provider if qa_credential is not None else None,
+            qa_model=qa_credential.model if qa_credential is not None else None,
             qa_max_attempts=settings.qa_max_attempts,
+            paper_map_provider=(
+                paper_map_credential.provider if paper_map_credential is not None else None
+            ),
+            paper_map_model=(
+                paper_map_credential.model if paper_map_credential is not None else None
+            ),
+            render_repair_provider=(
+                render_repair_credential.provider if render_repair_credential is not None else None
+            ),
+            render_repair_model=(
+                render_repair_credential.model if render_repair_credential is not None else None
+            ),
             translation_system_prompt=get_translation_system_prompt(
                 session,
                 user_id=principal.user_id,
@@ -149,6 +223,62 @@ def settings_status(request: Request) -> SettingsStatusResponse:
                 user_id=principal.user_id,
             ),
         )
+
+
+@router.get("/llm-routing", response_model=LlmProviderRoutingResponse)
+def get_llm_routing(request: Request) -> LlmProviderRoutingResponse:
+    principal = require_request_permission(request, Permission.SETTINGS_READ)
+    with request.app.state.session_factory() as session:
+        routing = get_llm_provider_routing(session, user_id=principal.user_id)
+        return LlmProviderRoutingResponse(**routing.as_dict())
+
+
+@router.put("/llm-routing", response_model=LlmProviderRoutingResponse)
+def update_llm_routing(
+    payload: LlmProviderRoutingUpdateRequest,
+    request: Request,
+) -> LlmProviderRoutingResponse:
+    principal = require_request_permission(request, Permission.SETTINGS_WRITE)
+    credential_service = getattr(request.app.state, "credential_service", None)
+    candidate_ids = {
+        value.strip()
+        for value in (
+            payload.default_credential_id,
+            payload.translation_credential_id,
+            payload.qa_credential_id,
+            payload.paper_map_credential_id,
+            payload.render_repair_credential_id,
+        )
+        if isinstance(value, str) and value.strip()
+    }
+    if candidate_ids:
+        if credential_service is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Protected credential storage is not available in this runtime.",
+            )
+        for credential_id in candidate_ids:
+            try:
+                credential_service.get_for_user(credential_id, principal.user_id)
+            except CredentialNotFoundError as error:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Selected provider credential was not found for this account.",
+                ) from error
+    with request.app.state.session_factory() as session:
+        saved = save_llm_provider_routing(
+            session,
+            LlmProviderRouting(
+                default_credential_id=payload.default_credential_id,
+                translation_credential_id=payload.translation_credential_id,
+                qa_credential_id=payload.qa_credential_id,
+                paper_map_credential_id=payload.paper_map_credential_id,
+                render_repair_credential_id=payload.render_repair_credential_id,
+            ),
+            user_id=principal.user_id,
+        )
+        session.commit()
+        return LlmProviderRoutingResponse(**saved.as_dict())
 
 
 @router.put("/automatic-ai-repair", response_model=AutomaticAiRepairResponse)

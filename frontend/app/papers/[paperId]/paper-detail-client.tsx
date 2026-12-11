@@ -1215,10 +1215,27 @@ function InlineLatexText({
   );
 }
 
-type RenderAsset = { path: string; mime_type: string; byte_size?: number };
-type TableRenderAsset = { path: string; mime_type: string; byte_size?: number };
+type RenderAsset = {
+  path: string;
+  mime_type: string;
+  byte_size?: number;
+  page_count?: number;
+  page_width_points?: number | null;
+  page_height_points?: number | null;
+};
+type TableRenderAsset = {
+  path: string;
+  mime_type: string;
+  byte_size?: number;
+  width_points?: number | null;
+  height_points?: number | null;
+};
 type PreviewMedia = {
   src: string;
+  previewSrc?: string;
+  aspectRatio?: string | null;
+  aspectRatioValue?: number | null;
+  displayWidthPx?: number | null;
   mimeType: string;
   alt: string;
   caption: string | null;
@@ -1268,6 +1285,49 @@ function renderAssets(payload: Record<string, unknown>): RenderAsset[] {
   ));
 }
 
+function pdfPreviewImageUrl(source: string): string {
+  return source.includes("?") ? `${source}&preview=image` : `${source}?preview=image`;
+}
+
+function assetDimensions(asset: RenderAsset): { aspectRatio: string; ratioValue: number } | null {
+  const width = asset.page_width_points;
+  const height = asset.page_height_points;
+  if (
+    typeof width === "number"
+    && Number.isFinite(width)
+    && width > 0
+    && typeof height === "number"
+    && Number.isFinite(height)
+    && height > 0
+  ) {
+    return { aspectRatio: `${width} / ${height}`, ratioValue: width / height };
+  }
+  return null;
+}
+
+function svgAssetDimensions(
+  asset: TableRenderAsset | null,
+): { aspectRatio: string; ratioValue: number; displayWidthPx: number } | null {
+  if (!asset || asset.mime_type !== "image/svg+xml") return null;
+  const width = asset.width_points;
+  const height = asset.height_points;
+  if (
+    typeof width === "number"
+    && Number.isFinite(width)
+    && width > 0
+    && typeof height === "number"
+    && Number.isFinite(height)
+    && height > 0
+  ) {
+    return {
+      aspectRatio: `${width} / ${height}`,
+      ratioValue: width / height,
+      displayWidthPx: Math.round(width * (96 / 72) * 1.18),
+    };
+  }
+  return null;
+}
+
 function MediaPreviewTrigger({
   media,
   className = "",
@@ -1278,6 +1338,21 @@ function MediaPreviewTrigger({
   onPreview: (media: PreviewMedia) => void;
 }) {
   const isPdf = media.mimeType === "application/pdf";
+  const isSvg = media.mimeType === "image/svg+xml";
+  const hasAdaptiveRatio = Boolean(media.aspectRatio && media.aspectRatioValue);
+  const pdfFrameStyle = hasAdaptiveRatio
+    ? ({
+        aspectRatio: media.aspectRatio!,
+        "--pdf-aspect-ratio": String(media.aspectRatioValue),
+      } as CSSProperties)
+    : undefined;
+  const svgFrameStyle = isSvg && hasAdaptiveRatio
+    ? ({
+        aspectRatio: media.aspectRatio!,
+        "--svg-aspect-ratio": String(media.aspectRatioValue),
+        ...(media.displayWidthPx ? { "--svg-display-width": `${media.displayWidthPx}px` } : {}),
+      } as CSSProperties)
+    : undefined;
   return (
     <button
       aria-label={`Enlarge ${media.label.toLowerCase()}`}
@@ -1286,14 +1361,36 @@ function MediaPreviewTrigger({
       type="button"
     >
       {isPdf ? (
-        <object
-          aria-hidden="true"
-          data={`${media.src}#toolbar=0&navpanes=0&view=FitH`}
-          tabIndex={-1}
-          type="application/pdf"
+        <span
+          className={hasAdaptiveRatio ? "figure-pdf-frame figure-pdf-adaptive" : "figure-pdf-frame"}
+          style={pdfFrameStyle}
         >
-          <span>PDF preview</span>
-        </object>
+          <object
+            aria-hidden="true"
+            data={`${media.src}#page=1&toolbar=0&navpanes=0&scrollbar=0&view=Fit`}
+            key={media.src}
+            tabIndex={-1}
+            type="application/pdf"
+          >
+            {media.previewSrc ? (
+              <img alt={media.alt} loading="lazy" src={media.previewSrc} />
+            ) : (
+              <span>PDF preview</span>
+            )}
+          </object>
+        </span>
+      ) : isSvg && hasAdaptiveRatio ? (
+        <span className="svg-vector-frame" style={svgFrameStyle}>
+          <object
+            aria-hidden="true"
+            data={media.src}
+            key={media.src}
+            tabIndex={-1}
+            type="image/svg+xml"
+          >
+            <img alt={media.alt} loading="lazy" src={media.src} />
+          </object>
+        </span>
       ) : (
         <img alt={media.alt} loading="lazy" src={media.src} />
       )}
@@ -1351,6 +1448,16 @@ function MediaPreviewDialog({
   }, [onDismiss]);
 
   const isPdf = media.mimeType === "application/pdf";
+  const isAdaptiveSvg = media.mimeType === "image/svg+xml" && Boolean(media.aspectRatio && media.aspectRatioValue);
+  const lightboxPdfUrl = media.aspectRatio
+    ? `${media.src}#view=Fit`
+    : `${media.src}#view=FitH`;
+  const lightboxSvgStyle = isAdaptiveSvg
+    ? ({
+        aspectRatio: media.aspectRatio!,
+        "--svg-aspect-ratio": String(media.aspectRatioValue),
+      } as CSSProperties)
+    : undefined;
   return (
     <div
       className="media-lightbox-backdrop"
@@ -1367,25 +1474,52 @@ function MediaPreviewDialog({
       >
         <header className="media-lightbox-header">
           <strong>{media.label}</strong>
-          <button
-            aria-label="Close media preview"
-            className="media-lightbox-close"
-            onClick={onDismiss}
-            ref={closeButtonRef}
-            type="button"
-          >
-            ×
-          </button>
+          <div className="media-lightbox-actions">
+            {isPdf ? (
+              <a
+                className="media-lightbox-raw-link"
+                href={media.src}
+                rel="noreferrer"
+                target="_blank"
+              >
+                打开原始 PDF
+              </a>
+            ) : null}
+            <button
+              aria-label="Close media preview"
+              className="media-lightbox-close"
+              onClick={onDismiss}
+              ref={closeButtonRef}
+              type="button"
+            >
+              ×
+            </button>
+          </div>
         </header>
         <div className="media-lightbox-content">
           {isPdf ? (
             <object
               aria-label={media.alt}
-              data={`${media.src}#toolbar=0&navpanes=0&view=FitH`}
+              data={lightboxPdfUrl}
               type="application/pdf"
             >
-              <p>This browser cannot display the PDF preview.</p>
+              {media.previewSrc ? (
+                <img alt={media.alt} src={media.previewSrc} />
+              ) : (
+                <p>This browser cannot display the PDF preview.</p>
+              )}
             </object>
+          ) : isAdaptiveSvg ? (
+            <div className="media-lightbox-svg-frame" style={lightboxSvgStyle}>
+              <object
+                aria-label={media.alt}
+                data={media.src}
+                key={media.src}
+                type="image/svg+xml"
+              >
+                <img alt={media.alt} src={media.src} />
+              </object>
+            </div>
           ) : (
             <img alt={media.alt} src={media.src} />
           )}
@@ -1485,7 +1619,9 @@ function PDFDocumentReader({
     ? `${pageWidth} / ${pageHeight * pageCount}`
     : null;
   const source = paperAssetUrl(paperId, asset.path);
-  const pageSource = `${source}#page=${page}&toolbar=0&navpanes=0&view=FitH`;
+  const pageSource = pageCount === 1
+    ? `${source}#page=${page}&toolbar=0&navpanes=0&scrollbar=0&view=Fit`
+    : `${source}#page=${page}&toolbar=0&navpanes=0&view=FitH`;
   const title = asset.path.split("/").at(-1) ?? "Embedded PDF";
 
   return (
@@ -1609,6 +1745,7 @@ function BlockRenderer({
     const nativeAssetUrl = nativeAsset
       ? paperBlockRenderAssetUrl(paperId, block.id, nativeAsset.path)
       : null;
+    const nativeSvgDimensions = svgAssetDimensions(nativeAsset);
     return (
       <section id={`block-${block.id}`} className="reader-block native-latex-block">
         {nativeAssetUrl ? (
@@ -1617,6 +1754,9 @@ function BlockRenderer({
               className="latex-native-block-render"
               media={{
                 src: nativeAssetUrl,
+                aspectRatio: nativeSvgDimensions?.aspectRatio ?? null,
+                aspectRatioValue: nativeSvgDimensions?.ratioValue ?? null,
+                displayWidthPx: nativeSvgDimensions?.displayWidthPx ?? null,
                 mimeType: nativeAsset?.mime_type ?? "image/svg+xml",
                 alt: `Rendered author-defined LaTeX environment${environment ? `: ${environment}` : ""}`,
                 caption: null,
@@ -1932,15 +2072,20 @@ function BlockRenderer({
           ) : null}
           {assets.map((asset) => {
             const source = paperAssetUrl(paperId, asset.path);
+            const isPdf = asset.mime_type === "application/pdf";
+            const dimensions = isPdf ? assetDimensions(asset) : null;
             return (
               <MediaPreviewTrigger
                 key={asset.path}
                 media={{
                   src: source,
+                  previewSrc: isPdf ? pdfPreviewImageUrl(source) : undefined,
+                  aspectRatio: dimensions?.aspectRatio ?? null,
+                  aspectRatioValue: dimensions?.ratioValue ?? null,
                   mimeType: asset.mime_type,
                   alt: caption ?? asset.path,
                   caption,
-                  label: asset.mime_type === "application/pdf" ? "Figure PDF preview" : "Figure preview",
+                  label: isPdf ? "Figure PDF preview" : "Figure preview",
                 }}
                 onPreview={onMediaPreview}
               />
@@ -2012,6 +2157,7 @@ function BlockRenderer({
     const renderAssetUrl = renderAsset
       ? paperTableRenderAssetUrl(paperId, block.id, renderAsset.path)
       : null;
+    const tableSvgDimensions = svgAssetDimensions(renderAsset);
     return (
       <figure id={`block-${block.id}`} className="reader-block rendered-table-block">
         <figcaption className="author-caption">
@@ -2033,6 +2179,9 @@ function BlockRenderer({
               className="latex-table-render"
               media={{
                 src: renderAssetUrl,
+                aspectRatio: tableSvgDimensions?.aspectRatio ?? null,
+                aspectRatioValue: tableSvgDimensions?.ratioValue ?? null,
+                displayWidthPx: tableSvgDimensions?.displayWidthPx ?? null,
                 mimeType: renderAsset?.mime_type ?? "image/svg+xml",
                 alt: caption ? `Rendered table: ${caption}` : "Rendered LaTeX table",
                 caption,
@@ -2160,6 +2309,9 @@ function BlockRenderer({
               className="latex-native-block-render latex-algorithm-render"
               media={{
                 src: nativeAssetUrl,
+                aspectRatio: svgAssetDimensions(nativeAsset)?.aspectRatio ?? null,
+                aspectRatioValue: svgAssetDimensions(nativeAsset)?.ratioValue ?? null,
+                displayWidthPx: svgAssetDimensions(nativeAsset)?.displayWidthPx ?? null,
                 mimeType: nativeAsset?.mime_type ?? "image/svg+xml",
                 alt: caption ? `Rendered algorithm: ${caption}` : "Rendered LaTeX algorithm",
                 caption,
@@ -2303,10 +2455,34 @@ function supportsTranslation(block: ContentBlock): boolean {
     && block.render_payload.caption.trim().length > 0;
 }
 
+const INSUFFICIENT_BALANCE_PATTERN =
+  /余额不足|无可用资源包|资源包已耗尽|欠费|请充值|额度不足|配额不足|额度已用完|code=111[23]\b|insufficient[_ ]?(?:quota|balance|user_quota)|credit balance is too low|billing[_ ]hard[_ ]limit|exceeded your current quota|arrearage|HTTP 402\b/i;
+
+function isInsufficientBalanceFailure(
+  errorType: string | null,
+  errorCode: string | null,
+  errorMessage: string | null,
+): boolean {
+  return (
+    errorType === "INSUFFICIENT_BALANCE"
+    || errorCode === "1113"
+    || errorCode === "1112"
+    || errorCode === "insufficient_quota"
+    || INSUFFICIENT_BALANCE_PATTERN.test(errorMessage ?? "")
+  );
+}
+
+function extractRawProviderError(errorMessage: string | null): string | null {
+  if (!errorMessage) return null;
+  const match = /Provider message:\s*(.+)$/i.exec(errorMessage.trim());
+  return match ? match[1].trim() : errorMessage.trim();
+}
+
 function isProviderApiFailure(errorType: string | null, errorMessage: string | null): boolean {
   return [
     "AUTHENTICATION",
     "CONTENT_REJECTED",
+    "INSUFFICIENT_BALANCE",
     "PROVIDER_5XX",
     "PROVIDER_HTTP",
     "RATE_LIMIT",
@@ -2330,15 +2506,43 @@ function ProviderErrorDetails({
   requestId?: string | null;
 }) {
   const contentRejected = errorType === "CONTENT_REJECTED" || errorCode === "1301";
-  const heading = contentRejected ? "内容安全策略拒绝了这次请求" : "LLM API 拒绝了这次请求";
+  const insufficientBalance = !contentRejected
+    && isInsufficientBalanceFailure(errorType, errorCode, errorMessage);
+  const rateLimited = !contentRejected && !insufficientBalance && errorType === "RATE_LIMIT";
+  const authFailed = errorType === "AUTHENTICATION";
+  const rawProviderMessage = extractRawProviderError(errorMessage);
+  const heading = contentRejected
+    ? "内容安全策略拒绝了这次请求"
+    : insufficientBalance
+      ? "模型服务商余额或额度不足"
+      : rateLimited
+        ? "触发了模型服务商速率/并发限制"
+        : authFailed
+          ? "API 密钥鉴权失败"
+          : "LLM API 拒绝了这次请求";
+  const description = contentRejected
+    ? "这可能是正常学术文本触发了模型供应商的安全规则；英文原文和用户数据没有丢失。"
+    : insufficientBalance
+      ? "当前账号余额或可用资源包不足，任务已停止自动重试；请充值或在「个人设置」中切换其他 Provider 后再试。"
+      : rateLimited
+        ? "模型服务商暂时限制了请求频次或并发数，系统会自动退避重试；如频繁出现可在「个人设置」切换服务商。"
+        : authFailed
+          ? "服务商拒绝了当前 API 密钥或权限，请在「个人设置」中核对密钥和接口地址。"
+          : "下面保留了供应商返回的原始错误信息，便于判断是参数、权限、额度还是服务策略问题。";
   return (
-    <div className={`provider-error-details${contentRejected ? " provider-error-safety" : ""}`}>
+    <div
+      className={
+        `provider-error-details${contentRejected ? " provider-error-safety" : ""}${insufficientBalance ? " provider-error-balance" : ""}`
+      }
+    >
       <strong>{heading}</strong>
-      <p>
-        {contentRejected
-          ? "这可能是正常学术文本触发了模型供应商的安全规则；英文原文和用户数据没有丢失。"
-          : "下面保留了供应商返回的诊断信息，便于判断是参数、权限、额度还是服务策略问题。"}
-      </p>
+      <p>{description}</p>
+      {rawProviderMessage ? (
+        <p className="provider-raw-error-inline" role="alert">
+          <strong>原始错误：</strong>
+          {rawProviderMessage}
+        </p>
+      ) : null}
       <dl>
         {provider ? <><dt>Provider</dt><dd>{provider}</dd></> : null}
         {model ? <><dt>Model</dt><dd>{model}</dd></> : null}
@@ -2347,7 +2551,7 @@ function ProviderErrorDetails({
         {requestId ? <><dt>Request ID</dt><dd><code>{requestId}</code></dd></> : null}
       </dl>
       {errorMessage ? (
-        <details open={contentRejected}>
+        <details open={contentRejected || insufficientBalance}>
           <summary>完整 API 错误</summary>
           <pre>{errorMessage}</pre>
         </details>
@@ -3797,12 +4001,22 @@ export default function PaperDetailClient({ paperId }: { paperId: string }) {
                     ) : null}
                   </div>
                 ) : null}
-                {task.error_message && isProviderApiFailure(task.error_code, task.error_message) ? (
-                  <details className="task-api-error" open={task.error_code === "CONTENT_REJECTED"}>
-                    <summary>查看完整 API 错误</summary>
-                    <pre role="alert">{task.error_message}</pre>
-                  </details>
-                ) : task.error_message ? <p role="alert">{task.error_message}</p> : null}
+                {task.error_message && isProviderApiFailure(task.error_code, task.error_message) ? (() => {
+                  const isBalance = isInsufficientBalanceFailure(task.error_code, null, task.error_message);
+                  const rawMsg = extractRawProviderError(task.error_message);
+                  return (
+                    <details
+                      className="task-api-error"
+                      open={task.error_code === "CONTENT_REJECTED" || isBalance}
+                    >
+                      <summary>
+                        {isBalance ? "余额不足" : task.error_code === "RATE_LIMIT" ? "速率限制" : "查看完整 API 错误"}
+                        {rawMsg ? `：${rawMsg}` : ""}
+                      </summary>
+                      <pre role="alert">{task.error_message}</pre>
+                    </details>
+                  );
+                })() : task.error_message ? <p role="alert">{task.error_message}</p> : null}
               </div>
               <div className="task-row-actions">
                 <TaskJumpButton paperId={paperId} task={task} />

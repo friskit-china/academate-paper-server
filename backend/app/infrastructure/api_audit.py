@@ -64,6 +64,8 @@ class ApiAuditMiddleware:
                                     if key
                                     in {
                                         "user_id",
+                                        "invitation_id",
+                                        "worker_id",
                                         "library_id",
                                         "paper_id",
                                         "annotation_id",

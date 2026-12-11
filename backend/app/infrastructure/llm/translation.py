@@ -2,14 +2,11 @@ from __future__ import annotations
 
 import json
 import re
-import time
-import urllib.error
-import urllib.request
-import uuid
 from dataclasses import dataclass, field
 from email.message import Message
 from typing import Any
 
+from app.domain.llm_providers import API_FORMAT_OPENAI_COMPATIBLE, normalize_api_format
 from app.domain.tasks import redact_task_error_message
 from app.domain.translation import (
     TranslationEntity,
@@ -19,9 +16,16 @@ from app.domain.translation import (
     TranslationUsage,
     Translator,
 )
+from app.infrastructure.llm.chat_client import (
+    ChatTransportError,
+    call_structured_chat,
+    decode_structured_json,
+    resolve_chat_endpoint,
+)
 from app.infrastructure.llm.provider_http import (
+    ProviderHTTPDiagnostic,
+    classify_provider_http_error,
     provider_http_error_message,
-    read_provider_http_error,
     sanitize_provider_identifier,
 )
 
@@ -332,26 +336,17 @@ def _retry_after(headers: Message | None) -> int | None:
         return None
 
 
-def _http_error(error: urllib.error.HTTPError, client_request_id: str) -> TranslationProviderError:
-    diagnostic = read_provider_http_error(error, client_request_id)
-    if diagnostic.is_content_safety_rejection:
-        error_type, retryable = "CONTENT_REJECTED", False
-    elif error.code in {401, 403}:
-        error_type, retryable = "AUTHENTICATION", False
-    elif error.code == 429:
-        error_type, retryable = "RATE_LIMIT", True
-    elif error.code >= 500:
-        error_type, retryable = "PROVIDER_5XX", True
-    elif error.code in {400, 404, 422}:
-        error_type, retryable = "REQUEST_REJECTED", False
-    else:
-        error_type, retryable = "PROVIDER_HTTP", False
+def _http_error(
+    diagnostic: ProviderHTTPDiagnostic,
+    headers: Message | None,
+) -> TranslationProviderError:
+    error_type, retryable = classify_provider_http_error(diagnostic)
     return TranslationProviderError(
         provider_http_error_message("Translation", diagnostic),
         error_type=error_type,
         error_code=diagnostic.error_code,
         retryable=retryable,
-        retry_after_seconds=_retry_after(error.headers),
+        retry_after_seconds=_retry_after(headers) if retryable else None,
         provider_request_id=diagnostic.request_id,
     )
 
@@ -363,107 +358,78 @@ class GLMChatTranslator:
     api_base: str = ""
     timeout_seconds: int = 60
     provider: str = "glm"
+    api_format: str = API_FORMAT_OPENAI_COMPATIBLE
+    thinking_effort: str | None = None
 
     def _endpoint(self) -> str:
-        base = self.api_base.strip().rstrip("/") or "https://open.bigmodel.cn/api/paas/v4"
-        return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        resolved_format = normalize_api_format(self.api_format, provider=self.provider)
+        return resolve_chat_endpoint(
+            api_base=self.api_base,
+            api_format=resolved_format,
+            provider=self.provider,
+            model=self.model,
+        )
 
     def translate(self, request: TranslationRequest, *, system_prompt: str) -> TranslationResult:
-        payload = {
-            "model": self.model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        f"{system_prompt}\n{SEGMENTED_TRANSLATION_CONTRACT}\nJSON schema:\n"
-                        f"{json.dumps(_schema(), ensure_ascii=False)}"
-                    ),
-                },
-                {"role": "user", "content": _prompt(request)},
-            ],
-            "response_format": {"type": "json_object"},
-            "thinking": {"type": "disabled"},
-            "stream": False,
-        }
-        client_request_id = str(uuid.uuid4())
-        http_request = urllib.request.Request(
-            self._endpoint(),
-            data=json.dumps(payload).encode(),
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-                "X-Client-Request-Id": client_request_id,
-            },
-            method="POST",
+        system_content = (
+            f"{system_prompt}\n{SEGMENTED_TRANSLATION_CONTRACT}\nJSON schema:\n"
+            f"{json.dumps(_schema(), ensure_ascii=False)}"
         )
-        started = time.monotonic()
         try:
-            with urllib.request.urlopen(http_request, timeout=self.timeout_seconds) as response:
-                response_payload = json.load(response)
-                provider_request_id = sanitize_provider_identifier(
-                    response.headers.get("x-request-id"),
-                    limit=255,
-                )
-        except urllib.error.HTTPError as error:
-            raise _http_error(error, client_request_id) from error
-        except (urllib.error.URLError, TimeoutError) as error:
-            raise TranslationProviderError(
-                f"Translation provider network request failed: {type(error).__name__}",
-                error_type="TIMEOUT" if isinstance(error, TimeoutError) else "NETWORK",
-                error_code=type(error).__name__,
-                retryable=True,
-            ) from error
-        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            response = call_structured_chat(
+                api_key=self.api_key,
+                model=self.model,
+                api_base=self.api_base,
+                provider=self.provider,
+                api_format=self.api_format,
+                system_content=system_content,
+                user_content=_prompt(request),
+                timeout_seconds=self.timeout_seconds,
+                json_mode=True,
+                thinking_enabled=False,
+                thinking_effort=self.thinking_effort,
+            )
+        except ChatTransportError as error:
+            if error.kind == "http" and error.diagnostic is not None:
+                headers = error.http_error.headers if error.http_error is not None else None
+                raise _http_error(error.diagnostic, headers) from error
+            if error.kind in {"timeout", "network"}:
+                err_code = error.error_code or "NetworkError"
+                raise TranslationProviderError(
+                    f"Translation provider network request failed: {err_code}",
+                    error_type="TIMEOUT" if error.kind == "timeout" else "NETWORK",
+                    error_code=error.error_code or "NetworkError",
+                    retryable=True,
+                ) from error
             raise TranslationProviderError(
                 "Translation provider returned invalid JSON.",
                 error_type="INVALID_RESPONSE",
                 error_code="invalid_json",
             ) from error
-        try:
-            output_text = response_payload["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as error:
-            raise TranslationProviderError(
-                "Translation provider returned no structured output.",
-                error_type="CONTENT_REJECTED",
-                error_code="no_output",
-            ) from error
-        if not isinstance(output_text, str) or not output_text.strip():
+        if not response.text.strip():
             raise TranslationProviderError(
                 "Translation provider returned no structured output.",
                 error_type="CONTENT_REJECTED",
                 error_code="no_output",
             )
-        try:
-            structured = json.loads(output_text)
-        except json.JSONDecodeError as error:
+        structured = decode_structured_json(response.text)
+        if structured is None:
             raise TranslationProviderError(
                 "Translation provider returned invalid structured output.",
                 error_type="INVALID_RESPONSE",
                 error_code="invalid_output_json",
-            ) from error
-        usage_payload = response_payload.get("usage", {})
+            )
         usage = TranslationUsage(
-            input_tokens=(
-                usage_payload.get("prompt_tokens") if isinstance(usage_payload, dict) else None
-            ),
-            output_tokens=(
-                usage_payload.get("completion_tokens") if isinstance(usage_payload, dict) else None
-            ),
+            input_tokens=response.input_tokens,
+            output_tokens=response.output_tokens,
         )
         translations, entities = _parse_translations(structured, request)
         return TranslationResult(
             translations=translations,
             entities=entities,
             usage=usage,
-            latency_ms=round((time.monotonic() - started) * 1000),
-            provider_request_id=(
-                provider_request_id
-                or sanitize_provider_identifier(
-                    response_payload.get("id") if isinstance(response_payload, dict) else None,
-                    limit=255,
-                )
-                or client_request_id
-            ),
+            latency_ms=response.latency_ms,
+            provider_request_id=response.provider_request_id,
         )
 
 
@@ -486,17 +452,32 @@ class FakeTranslator:
 
 
 def build_translator(
-    *, api_key: str, model: str, api_base: str, provider: str, timeout_seconds: int = 60
+    *,
+    api_key: str,
+    model: str,
+    api_base: str,
+    provider: str,
+    timeout_seconds: int = 60,
+    api_format: str | None = None,
+    thinking_effort: str | None = None,
 ) -> Translator:
     normalized = provider.strip().lower()
-    if normalized in {"glm", "deepseek"}:
-        if normalized == "deepseek" and not api_base.strip():
-            raise ValueError("DeepSeek requires an explicit API base.")
-        return GLMChatTranslator(
-            api_key=api_key,
-            model=model,
-            api_base=api_base,
-            timeout_seconds=timeout_seconds,
+    try:
+        resolved_format = normalize_api_format(
+            api_format,
             provider=normalized,
+            strict_provider=(api_format is None),
         )
-    raise ValueError(f"Unsupported translation provider: {provider}")
+    except ValueError as error:
+        raise ValueError(f"Unsupported translation provider: {provider}") from error
+    if normalized != "glm" and not api_base.strip():
+        raise ValueError(f"{normalized} requires an explicit API base.")
+    return GLMChatTranslator(
+        api_key=api_key,
+        model=model,
+        api_base=api_base,
+        timeout_seconds=timeout_seconds,
+        provider=normalized,
+        api_format=resolved_format,
+        thinking_effort=thinking_effort,
+    )

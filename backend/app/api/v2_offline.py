@@ -132,13 +132,25 @@ def _map_revision(
 ) -> str:
     if not principal.has(Permission.PAPER_MAP_READ):
         return _hash_revision("map-1", "unavailable")
-    current = current_paper_map(session, paper_id, workspace_id=principal.active_workspace_id)
+    current = current_paper_map(
+        session,
+        paper_id,
+        workspace_id=principal.active_workspace_id,
+        user_id=principal.user_id,
+    )
     paper_map = (
-        session.scalar(paper_maps._map_query(current.id, principal.active_workspace_id))
+        session.scalar(
+            paper_maps._map_query(current.id, principal.active_workspace_id, principal.user_id)
+        )
         if current is not None
         else None
     )
-    credential = request_llm_task_credential(request, user_id=principal.user_id, required=False)
+    credential = request_llm_task_credential(
+        request,
+        user_id=principal.user_id,
+        feature="paper_map",
+        required=False,
+    )
     payload = paper_maps._serialize_map(paper_map).model_dump(mode="json") if paper_map else None
     if payload is not None:
         # The relationship loader does not guarantee row order for nodes and edges.

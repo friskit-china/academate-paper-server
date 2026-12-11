@@ -47,6 +47,8 @@ class ManagedUserResponse(BaseModel):
     is_installation_owner: bool
     created_at: datetime
     updated_at: datetime
+    paper_count: int = 0
+    last_active_at: datetime | None = None
 
 
 class ManagedUserListResponse(BaseModel):
@@ -71,6 +73,8 @@ def _response(user: ManagedUser) -> ManagedUserResponse:
         is_installation_owner=user.is_installation_owner,
         created_at=user.created_at,
         updated_at=user.updated_at,
+        paper_count=user.paper_count,
+        last_active_at=user.last_active_at,
     )
 
 

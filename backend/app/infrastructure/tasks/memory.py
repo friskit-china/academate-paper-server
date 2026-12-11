@@ -12,6 +12,11 @@ from app.domain.tasks import (
     redact_task_error_message,
     require_secret_free_task_data,
 )
+from app.infrastructure.tasks.fair_queue import (
+    fair_queue_lane_key,
+    fair_queue_priority_band,
+    utc_sort_timestamp,
+)
 
 _MutationResult = TypeVar("_MutationResult")
 
@@ -23,11 +28,34 @@ class InMemoryTaskQueue:
         self._tasks: list[QueuedTask] = []
         self._by_idempotency_key: dict[tuple[str, str], QueuedTask] = {}
         self._claims: dict[str, tuple[QueuedTask, str]] = {}
+        self._enqueue_seq = 0
+        self._enqueue_order: dict[str, int] = {}
+        self._dispatch_seq = 0
+        self._lane_last_seq: dict[str, int] = {}
         self._lock = Lock()
 
+    @staticmethod
+    def _lane_key(task: QueuedTask) -> str:
+        return fair_queue_lane_key(
+            requested_by_user_id=task.requested_by_user_id,
+            paper_id=task.paper_id,
+            scope_key=task.scope_key,
+        )
+
     def _queue(self, task: QueuedTask) -> None:
+        if task.id not in self._enqueue_order:
+            self._enqueue_seq += 1
+            self._enqueue_order[task.id] = self._enqueue_seq
         self._tasks.append(task)
-        self._tasks.sort(key=lambda item: (item.priority, item.available_at, item.id))
+        self._tasks.sort(
+            key=lambda item: (
+                fair_queue_priority_band(item.priority),
+                item.priority,
+                utc_sort_timestamp(item.available_at),
+                self._enqueue_order.get(item.id, 0),
+                item.id,
+            )
+        )
         self._by_idempotency_key[(task.scope_key, task.idempotency_key)] = task
 
     def _require_owned_claim(
@@ -88,7 +116,32 @@ class InMemoryTaskQueue:
         with self._lock:
             if not self._tasks:
                 return None
-            task = self._tasks.pop(0)
+            # self._tasks is already sorted by intra-lane priority/order, so the first task seen
+            # for each lane is that lane's head task.
+            heads_by_lane: dict[str, tuple[int, QueuedTask]] = {}
+            for index, candidate in enumerate(self._tasks):
+                lane = self._lane_key(candidate)
+                if lane not in heads_by_lane:
+                    heads_by_lane[lane] = (index, candidate)
+            in_flight_by_lane: dict[str, int] = {}
+            for claimed_task, _owner in self._claims.values():
+                lane = self._lane_key(claimed_task)
+                in_flight_by_lane[lane] = in_flight_by_lane.get(lane, 0) + 1
+            winner_lane, (winner_index, _winner_task) = min(
+                heads_by_lane.items(),
+                key=lambda item: (
+                    fair_queue_priority_band(item[1][1].priority),
+                    in_flight_by_lane.get(item[0], 0),
+                    self._lane_last_seq.get(item[0], 0),
+                    item[1][1].priority,
+                    utc_sort_timestamp(item[1][1].available_at),
+                    self._enqueue_order.get(item[1][1].id, 0),
+                    item[1][1].id,
+                ),
+            )
+            task = self._tasks.pop(winner_index)
+            self._dispatch_seq += 1
+            self._lane_last_seq[winner_lane] = self._dispatch_seq
             claimed = replace(
                 task,
                 attempt_count=task.attempt_count + 1,

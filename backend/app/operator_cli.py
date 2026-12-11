@@ -23,6 +23,7 @@ from app.application.invitations import (
     InvitationSummary,
 )
 from app.config import RuntimeConfigurationError, Settings, get_settings
+from app.infrastructure.credentials import CredentialAdapterError, build_credential_adapters
 from app.infrastructure.db import build_engine, build_session_factory
 from app.infrastructure.invitations import (
     DatabaseInvitationRepository,
@@ -149,13 +150,20 @@ def main(
     arguments = _parser().parse_args(argv)
     try:
         application_settings = settings or get_settings()
-        application_settings.validate_runtime_configuration()
+        runtime_profile = application_settings.validate_runtime_configuration()
         if application_settings.web_public_origin is None:
             raise RuntimeConfigurationError(
                 "WEB_PUBLIC_ORIGIN is required for operator invitation URLs."
             )
+        credential_adapters = build_credential_adapters(
+            runtime_profile=runtime_profile,
+            os_secret_store_mode=application_settings.os_secret_store_mode,
+            local_installation_id=application_settings.local_installation_id,
+            credential_installation_id=application_settings.credential_installation_id,
+            credential_master_key=application_settings.credential_master_key_material,
+        )
         engine = build_engine(application_settings.database_url)
-    except (RuntimeConfigurationError, ValidationError, ValueError):
+    except (CredentialAdapterError, RuntimeConfigurationError, ValidationError, ValueError):
         print(
             "operator-cli: [RUNTIME_CONFIGURATION_INVALID] 容器运行配置无效；请恢复受管 "
             "amp.env 后重试。",
@@ -168,6 +176,12 @@ def main(
             repository=DatabaseInvitationRepository(build_session_factory(engine)),
             token_codec=SecureInvitationTokenCodec(),
             web_public_origin=application_settings.web_public_origin,
+            secret_store=(
+                credential_adapters.secret_store if credential_adapters is not None else None
+            ),
+            cipher=(
+                credential_adapters.cipher if credential_adapters is not None else None
+            ),
         )
         actor = InvitationActor.operator_cli()
         try:

@@ -48,7 +48,6 @@ export function OnboardingWizard() {
   const submitInFlight = useRef(false);
   const [status, setStatus] = useState<OnboardingStatus | null>(null);
   const [step, setStep] = useState(0);
-  const [displayName, setDisplayName] = useState("");
   const [configureLlm, setConfigureLlm] = useState(false);
   const [credential, setCredential] = useState<OnboardingCredentialWrite>({
     ...EMPTY_PERSONAL_CREDENTIAL,
@@ -59,7 +58,7 @@ export function OnboardingWizard() {
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const draft: OnboardingDraft = { displayName, configureLlm, credential };
+  const draft: OnboardingDraft = { configureLlm, credential };
 
   useEffect(() => {
     let cancelled = false;
@@ -71,7 +70,6 @@ export function OnboardingWizard() {
           return;
         }
         setStatus(nextStatus);
-        setDisplayName(nextStatus.display_name);
         setAutomaticTranslation(nextStatus.automatic_translation_enabled);
         setAutomaticAiRepair(nextStatus.automatic_ai_repair_enabled);
       })
@@ -111,11 +109,10 @@ export function OnboardingWizard() {
   }
 
   async function complete() {
-    if (submitInFlight.current) return;
-    const profileError = validateOnboardingStep(1, draft);
-    const credentialError = validateOnboardingStep(2, draft);
-    if (profileError !== null || credentialError !== null) {
-      setError(profileError ?? credentialError);
+    if (submitInFlight.current || status === null) return;
+    const credentialError = validateOnboardingStep(1, draft);
+    if (credentialError !== null) {
+      setError(credentialError);
       return;
     }
 
@@ -124,7 +121,7 @@ export function OnboardingWizard() {
     setError(null);
     try {
       const completed = await completeOnboarding({
-        display_name: displayName.trim(),
+        display_name: status.username,
         automatic_translation_enabled: automaticTranslation,
         automatic_ai_repair_enabled: automaticAiRepair,
         credential: onboardingCredentialPayload(draft),
@@ -178,7 +175,7 @@ export function OnboardingWizard() {
           <section aria-labelledby="onboarding-welcome-heading">
             <p className="eyebrow">欢迎加入 AcadeMate Paper</p>
             <h2 id="onboarding-welcome-heading" ref={headingRef} tabIndex={-1}>先完成你的个人设置</h2>
-            <p>这个向导只配置你的资料、个人 LLM 凭据和阅读偏好。完成后即可进入文库。</p>
+            <p>当前账号：{status.username}。这个向导用于配置个人 LLM 凭据和阅读偏好，完成后即可进入文库。</p>
             <div className="setup-info-box">
               <strong>LLM 凭据可以跳过</strong>
               <p>不配置凭据也可以导入和阅读论文；需要翻译或辅助修复时再到个人设置中添加。</p>
@@ -187,30 +184,6 @@ export function OnboardingWizard() {
         ) : null}
 
         {step === 1 ? (
-          <section aria-labelledby="onboarding-profile-heading">
-            <p className="eyebrow">个人资料</p>
-            <h2 id="onboarding-profile-heading" ref={headingRef} tabIndex={-1}>确认你的显示信息</h2>
-            <div className="setup-form-grid">
-              <label>
-                <span>用户名</span>
-                <input aria-readonly="true" readOnly value={status.username} />
-              </label>
-              <label>
-                <span>显示名称</span>
-                <input
-                  autoComplete="name"
-                  maxLength={128}
-                  onChange={(event) => setDisplayName(event.target.value)}
-                  required
-                  value={displayName}
-                />
-              </label>
-            </div>
-            <p className="setup-field-help">用户名由注册结果确定；显示名称可以在此修改。</p>
-          </section>
-        ) : null}
-
-        {step === 2 ? (
           <section aria-labelledby="onboarding-credential-heading">
             <p className="eyebrow">个人 LLM</p>
             <h2 id="onboarding-credential-heading" ref={headingRef} tabIndex={-1}>配置个人 LLM 凭据（可选）</h2>
@@ -287,7 +260,7 @@ export function OnboardingWizard() {
           </section>
         ) : null}
 
-        {step === 3 ? (
+        {step === 2 ? (
           <section aria-labelledby="onboarding-preferences-heading">
             <p className="eyebrow">使用偏好</p>
             <h2 id="onboarding-preferences-heading" ref={headingRef} tabIndex={-1}>选择个人自动化偏好</h2>
@@ -325,7 +298,6 @@ export function OnboardingWizard() {
             <p>确认后会一次保存并完成个人向导。</p>
             <dl className="setup-review-list">
               <div><dt>用户名</dt><dd>{status.username}</dd></div>
-              <div><dt>显示名称</dt><dd>{displayName.trim()}</dd></div>
               <div>
                 <dt>个人 LLM</dt>
                 <dd>
@@ -359,7 +331,6 @@ export function OnboardingWizard() {
           </button>
         )}
       </div>
-      <p className="setup-privacy-note">API 凭据只随完成请求提交；页面仅展示脱敏结果。</p>
     </form>
   );
 }

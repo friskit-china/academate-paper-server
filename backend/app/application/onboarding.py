@@ -186,6 +186,13 @@ class OnboardingService:
             if self.credential_service is not None
             else None
         )
+        if (
+            credential is not None
+            and credential.user_id is not None
+            and credential.user_id != principal.user_id
+        ):
+            # Onboarding tracks only the user's own personal credential entry.
+            credential = None
         return OnboardingProfile(
             username=record.username,
             display_name=record.display_name,

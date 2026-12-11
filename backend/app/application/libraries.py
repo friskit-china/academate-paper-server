@@ -21,10 +21,12 @@ from app.infrastructure.db.library_models import (
     LibraryModel,
 )
 from app.infrastructure.db.models import (
+    InstallationStateModel,
     LibraryItemModel,
     PaperModel,
     ProcessingTaskModel,
     UserModel,
+    UserPaperPreferenceModel,
     WorkspaceMembershipModel,
     WorkspaceModel,
     now_utc,
@@ -32,6 +34,15 @@ from app.infrastructure.db.models import (
 
 LibraryAction = Literal["read", "import", "manage", "remove"]
 ACTIONS = ("read", "import", "manage", "remove")
+
+
+def personal_library_key(user_id: str) -> str:
+    return f"personal:{user_id}"
+
+
+def is_multi_user_installation(session: Session) -> bool:
+    installation = session.get(InstallationStateModel, "installation")
+    return installation is not None and installation.installation_mode == "MULTI_USER"
 
 
 class LibraryError(RuntimeError):
@@ -154,7 +165,13 @@ def ensure_default_library(session: Session, principal: RequestPrincipal) -> Lib
     )
     session.add(library)
     session.flush()
-    for member in members:
+    multi_user = is_multi_user_installation(session)
+    granted_members = (
+        [member for member in members if member.user_id == library.owner_user_id]
+        if multi_user
+        else members
+    )
+    for member in granted_members:
         session.add(
             LibraryGrantModel(
                 library_id=library.id,
@@ -175,6 +192,93 @@ def ensure_default_library(session: Session, principal: RequestPrincipal) -> Lib
         session.add(LibraryEntryModel(library_id=library.id, library_item_id=item_id))
     session.flush()
     return library
+
+
+def ensure_personal_library(
+    session: Session,
+    *,
+    user_id: str,
+    workspace_id: str,
+    granted_by_user_id: str | None,
+    source: str,
+) -> LibraryModel:
+    """Create a private personal library for one multi-user member; never restore revoked grants."""
+    key = personal_library_key(user_id)
+    library = session.scalar(
+        select(LibraryModel).where(
+            LibraryModel.workspace_id == workspace_id,
+            LibraryModel.key == key,
+        )
+    )
+    if library is not None:
+        return library
+    workspace = session.get(WorkspaceModel, workspace_id)
+    if workspace is None:
+        raise LibraryError("LIBRARY_NOT_FOUND")
+    library = LibraryModel(
+        id=str(uuid5(NAMESPACE_URL, f"academatepaper:personal-library:{workspace.id}:{user_id}")),
+        workspace_id=workspace.id,
+        owner_user_id=user_id,
+        key=key,
+        name=workspace.name,
+    )
+    session.add(library)
+    session.flush()
+    session.add(
+        LibraryGrantModel(
+            library_id=library.id,
+            user_id=user_id,
+            grant_source=source,
+            granted_by_user_id=granted_by_user_id,
+            can_read=True,
+            can_import=True,
+            can_manage=True,
+            can_remove=True,
+        )
+    )
+    session.flush()
+    return library
+
+
+def resolve_user_import_library(session: Session, principal: RequestPrincipal) -> LibraryModel:
+    """Resolve the caller's target library for compatibility `/papers/import`.
+
+    In multi-user mode each member imports into their own personal library (or the default
+    library if they own it). Never lazily creates or re-grants revoked access.
+    """
+    default_library = ensure_default_library(session, principal)
+    if not is_multi_user_installation(session):
+        return default_library
+    personal = session.scalar(
+        select(LibraryModel).where(
+            LibraryModel.workspace_id == principal.active_workspace_id,
+            LibraryModel.key == personal_library_key(principal.user_id),
+            library_access_predicate(principal, "import"),
+        )
+    )
+    if personal is not None:
+        return personal
+    if default_library.owner_user_id == principal.user_id:
+        return default_library
+    owned = session.scalar(
+        select(LibraryModel)
+        .where(
+            LibraryModel.workspace_id == principal.active_workspace_id,
+            LibraryModel.owner_user_id == principal.user_id,
+            library_access_predicate(principal, "import"),
+        )
+        .order_by(LibraryModel.created_at, LibraryModel.id)
+    )
+    if owned is not None:
+        return owned
+    fallback = session.scalar(
+        select(LibraryModel)
+        .where(library_access_predicate(principal, "import"))
+        .order_by(LibraryModel.created_at, LibraryModel.id)
+    )
+    if fallback is not None:
+        return fallback
+    return default_library
 
 
 def require_library(
@@ -400,6 +504,19 @@ def import_into_library(
     created = session.get(LibraryEntryModel, (library_id, item.id)) is None
     if created:
         session.add(LibraryEntryModel(library_id=library_id, library_item_id=item.id))
+    if is_multi_user_installation(session):
+        preference = session.get(
+            UserPaperPreferenceModel,
+            (principal.active_workspace_id, principal.user_id, paper.id),
+        )
+        if preference is None:
+            session.add(
+                UserPaperPreferenceModel(
+                    workspace_id=principal.active_workspace_id,
+                    user_id=principal.user_id,
+                    paper_id=paper.id,
+                )
+            )
     # Shared application scheduling contract; neither API version runs a task handler.
     source_ready = any(
         source.source_type in {"ARXIV_TARBALL", "ARXIV_PDF"} for source in paper.sources
@@ -473,17 +590,31 @@ def grant_new_workspace_member_defaults(
     """
     principal = RequestPrincipal(user_id=user_id, active_workspace_id=workspace_id)
     library = ensure_default_library(session, principal)
+    membership = session.get(WorkspaceMembershipModel, (workspace_id, user_id))
+    if (
+        is_multi_user_installation(session)
+        and membership is not None
+        and membership.role != "OWNER"
+        and library.owner_user_id != user_id
+    ):
+        ensure_personal_library(
+            session,
+            user_id=user_id,
+            workspace_id=workspace_id,
+            granted_by_user_id=granted_by_user_id,
+            source=source,
+        )
+        return
     grant = session.get(LibraryGrantModel, (library.id, user_id))
     if grant is None:
         grant = LibraryGrantModel(library_id=library.id, user_id=user_id)
         session.add(grant)
     elif grant.grant_source != "WORKSPACE_BOOTSTRAP":
         return
-    membership = session.get(WorkspaceMembershipModel, (workspace_id, user_id))
     grant.can_read = True
     grant.can_import = True
-    grant.can_manage = membership.role == "OWNER"
-    grant.can_remove = membership.role == "OWNER"
+    grant.can_manage = membership is not None and membership.role == "OWNER"
+    grant.can_remove = membership is not None and membership.role == "OWNER"
     grant.grant_source = source
     grant.granted_by_user_id = granted_by_user_id
     session.flush()

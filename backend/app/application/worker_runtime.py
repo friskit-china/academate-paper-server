@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass
+from datetime import datetime
 from threading import RLock
 
 from app.domain.os_adapters import ToolchainCapability
@@ -71,6 +72,8 @@ class WorkerLifecycle:
         self._state = WorkerRuntimeState.STARTING
         self._runtime_capabilities: tuple[ToolchainCapability, ...] = ()
         self._active_tasks = 0
+        self._started_at: datetime = self._clock.now()
+        self._last_work_at: datetime | None = None
         self._last_heartbeat_at: float | None = None
 
     @property
@@ -95,14 +98,35 @@ class WorkerLifecycle:
         with self._lock:
             self._state = state
             self._active_tasks = active_tasks
+            if active_tasks > 0:
+                self._last_work_at = self._clock.now()
             if runtime_capabilities is not None:
                 self._runtime_capabilities = tuple(sorted(set(runtime_capabilities), key=str))
             self.publish(force=True)
 
+    def record_work(self, *, active_tasks: int | None = None) -> None:
+        with self._lock:
+            self._last_work_at = self._clock.now()
+            if active_tasks is not None:
+                self._active_tasks = active_tasks
+            self.publish(force=True)
+
+    def set_task_capacity(self, task_capacity: int) -> None:
+        if task_capacity < 1:
+            raise ValueError("task capacity must be positive")
+        with self._lock:
+            if self._task_capacity == task_capacity:
+                return
+            self._task_capacity = task_capacity
+            self.publish(force=True)
+
     def heartbeat(self, *, active_tasks: int) -> None:
         with self._lock:
+            previous_active = self._active_tasks
             self._active_tasks = active_tasks
-            self.publish(force=False)
+            if active_tasks > 0 or previous_active > 0:
+                self._last_work_at = self._clock.now()
+            self.publish(force=previous_active != active_tasks)
 
     def publish(self, *, force: bool) -> None:
         with self._lock:
@@ -113,14 +137,19 @@ class WorkerLifecycle:
                 and monotonic_now - self._last_heartbeat_at < self._heartbeat_interval_seconds
             ):
                 return
+            now = self._clock.now()
+            if self._active_tasks > 0:
+                self._last_work_at = now
             heartbeat = WorkerHeartbeat(
                 instance_id=self.instance_id,
                 state=self._state,
-                observed_at=self._clock.now(),
+                observed_at=now,
                 accepting_tasks=self.accepting_tasks,
                 active_tasks=self._active_tasks,
-                task_capacity=self._task_capacity,
+                task_capacity=max(self._task_capacity, self._active_tasks, 1),
                 runtime_capabilities=self._runtime_capabilities,
+                started_at=self._started_at,
+                last_work_at=self._last_work_at,
             )
             self._heartbeat_store.publish(heartbeat)
             self._last_heartbeat_at = monotonic_now

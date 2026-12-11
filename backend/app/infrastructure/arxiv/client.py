@@ -598,16 +598,16 @@ class ArxivClient:
             content, _ = self._download(f"{self.api_base}?{query}", self.metadata_max_bytes)
             return self._parse_atom_metadata(content)
         except ArxivClientError as error:
-            if not error.retryable:
+            if not error.retryable and error.status_code != 403:
                 raise
-            if error.status_code == 429:
+            if error.status_code in {403, 429}:
                 self._metadata_api_cooldown_until = time.monotonic() + max(
                     self.metadata_api_cooldown_seconds,
                     float(error.retry_after_seconds or 0),
                 )
             # The public abstract page exposes standard Highwire citation meta tags.
             # It is a deterministic first-party fallback and avoids making local
-            # parsing/rendering depend on temporary Atom API availability.
+            # parsing/rendering depend on temporary Atom API availability or edge 403s.
             return self._fetch_html_metadata(identifier)
 
     def fetch_source(

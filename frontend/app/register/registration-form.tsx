@@ -13,7 +13,7 @@ function registrationError(error: unknown): string {
     return "当前安装未开放邀请注册，请联系管理员确认服务状态。";
   }
   if (error.status === 409) return "这个用户名不可用，请更换用户名后重试。";
-  if (error.status === 422) return "注册信息未通过校验，请检查用户名、显示名称和密码。";
+  if (error.status === 422) return "注册信息未通过校验，请检查用户名和密码。";
   if (error.status === 429) return "尝试次数过多，请稍后再试。";
   return "注册未能安全完成，请稍后重试或联系管理员。";
 }
@@ -24,7 +24,6 @@ export function RegistrationForm() {
   const [inviteToken, setInviteToken] = useState<string | null>(null);
   const [fragmentReady, setFragmentReady] = useState(false);
   const [username, setUsername] = useState("");
-  const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
   const [passwordConfirmation, setPasswordConfirmation] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -42,7 +41,6 @@ export function RegistrationForm() {
     if (submitInFlight.current || inviteToken === null) return;
     const validationError = validateRegistrationDraft({
       username,
-      displayName,
       password,
       passwordConfirmation,
     });
@@ -54,11 +52,12 @@ export function RegistrationForm() {
     submitInFlight.current = true;
     setSubmitting(true);
     setError(null);
+    const trimmedUsername = username.trim();
     try {
       await registerWebSession({
         invite_token: inviteToken,
-        username: username.trim(),
-        display_name: displayName.trim(),
+        username: trimmedUsername,
+        display_name: trimmedUsername,
         password,
       });
       setInviteToken(null);
@@ -86,31 +85,18 @@ export function RegistrationForm() {
 
   return (
     <form className="registration-form" onSubmit={submit}>
-      <div className="setup-form-grid">
-        <label>
-          <span>用户名</span>
-          <input
-            autoComplete="username"
-            disabled={submitting}
-            maxLength={64}
-            minLength={3}
-            onChange={(event) => setUsername(event.target.value)}
-            required
-            value={username}
-          />
-        </label>
-        <label>
-          <span>显示名称</span>
-          <input
-            autoComplete="name"
-            disabled={submitting}
-            maxLength={128}
-            onChange={(event) => setDisplayName(event.target.value)}
-            required
-            value={displayName}
-          />
-        </label>
-      </div>
+      <label>
+        <span>用户名</span>
+        <input
+          autoComplete="username"
+          disabled={submitting}
+          maxLength={64}
+          minLength={3}
+          onChange={(event) => setUsername(event.target.value)}
+          required
+          value={username}
+        />
+      </label>
       <div className="setup-form-grid">
         <label>
           <span>密码</span>

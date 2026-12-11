@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -68,11 +69,16 @@ from app.infrastructure.registration import DatabaseRegistrationRepository
 from app.infrastructure.runtime_installation import DatabaseRuntimeInstallationModeProvider
 from app.infrastructure.security import ScryptPasswordHasher, SecureBootstrapTokenIssuer
 from app.infrastructure.storage import LocalFileStorage
+from app.infrastructure.system_metrics import ServerMetricsCollector
 from app.infrastructure.tasks import DatabaseTaskQueue
 from app.infrastructure.user_admin import DatabaseUserAdministrationRepository
 from app.infrastructure.web_sessions import (
     DatabaseWebSessionRepository,
     SecureWebSessionTokenCodec,
+)
+from app.infrastructure.worker_pool_control import (
+    WorkerPoolControlClient,
+    worker_control_socket_path,
 )
 
 if TYPE_CHECKING:
@@ -149,11 +155,57 @@ def create_app(
         )
         session_cookie_name = application_settings.web_session_cookie_name
 
+    worker_pool_control = WorkerPoolControlClient(
+        worker_control_socket_path(
+            application_settings.database_url,
+            explicit_path=os.environ.get("SERVER_WORKER_CONTROL_SOCKET"),
+        )
+    )
+
+    def _probe_runtime_load() -> tuple[int, int, int]:
+        from sqlalchemy import func, select
+
+        from app.domain.enums import TaskStatus
+        from app.infrastructure.db.models import ProcessingTaskModel
+
+        with session_factory() as probe_session:
+            rows = probe_session.execute(
+                select(ProcessingTaskModel.status, func.count())
+                .where(
+                    ProcessingTaskModel.visibility != "SYSTEM",
+                    ProcessingTaskModel.status.in_((TaskStatus.QUEUED, TaskStatus.RUNNING)),
+                )
+                .group_by(ProcessingTaskModel.status)
+            ).all()
+        counts = {str(status): int(count) for status, count in rows}
+        pool = worker_pool_control.list_workers()
+        active_workers = (
+            sum(1 for item in pool.workers if item.alive and not item.stopping)
+            if pool.managed
+            else 0
+        )
+        return (
+            counts.get(TaskStatus.QUEUED.value, 0),
+            counts.get(TaskStatus.RUNNING.value, 0),
+            active_workers,
+        )
+
+    server_metrics = ServerMetricsCollector(
+        storage_root=application_settings.storage_root,
+        queue_probe=_probe_runtime_load,
+        sample_interval_seconds=5.0,
+        max_samples=60,
+    )
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         storage.initialize()
-        yield
-        engine.dispose()
+        server_metrics.start()
+        try:
+            yield
+        finally:
+            server_metrics.stop()
+            engine.dispose()
 
     app = FastAPI(
         title="AcadeMate Paper API",
@@ -162,6 +214,8 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.settings = application_settings
+    app.state.worker_pool_control = worker_pool_control
+    app.state.server_metrics = server_metrics
     app.state.runtime_profile = runtime_profile
     app.state.runtime_setup_state_provider = (
         setup_state_provider or DatabaseRuntimeSetupStateProvider(session_factory)
@@ -218,6 +272,16 @@ def create_app(
                 repository=DatabaseInvitationRepository(session_factory),
                 token_codec=invitation_token_codec,
                 web_public_origin=application_settings.web_public_origin,
+                secret_store=(
+                    credential_adapters.secret_store
+                    if credential_adapters is not None
+                    else None
+                ),
+                cipher=(
+                    credential_adapters.cipher
+                    if credential_adapters is not None
+                    else None
+                ),
             )
     credential_service: CredentialService | None = None
     if credential_adapters is not None:

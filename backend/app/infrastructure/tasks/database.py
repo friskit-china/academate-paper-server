@@ -5,7 +5,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
 
-from sqlalchemy import and_, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -19,7 +19,14 @@ from app.domain.tasks import (
     redact_task_error_message,
     require_secret_free_task_data,
 )
-from app.infrastructure.db.models import ProcessingTaskModel
+from app.infrastructure.db.models import ProcessingTaskModel, WorkerTaskExecutionModel
+from app.infrastructure.tasks.fair_queue import (
+    load_fair_dispatch_state,
+    record_fair_dispatch,
+    sql_fair_queue_lane_expr,
+    sql_priority_band_expr,
+    utc_sort_timestamp,
+)
 
 _MutationResult = TypeVar("_MutationResult")
 
@@ -128,16 +135,37 @@ class DatabaseTaskQueue:
             self._begin_write(session)
             now = _now()
             task = ProcessingTaskModel
+            abandoned_ids = list(
+                session.scalars(
+                    select(task.id).where(
+                        task.status == TaskStatus.RUNNING,
+                        or_(
+                            task.worker_id.is_(None),
+                            task.lease_expires_at.is_(None),
+                            task.lease_expires_at <= now,
+                        ),
+                    )
+                ).all()
+            )
+            if not abandoned_ids:
+                session.commit()
+                return 0
+            session.execute(
+                update(WorkerTaskExecutionModel)
+                .where(
+                    WorkerTaskExecutionModel.task_id.in_(abandoned_ids),
+                    WorkerTaskExecutionModel.status == TaskStatus.RUNNING,
+                )
+                .values(
+                    status=TaskStatus.FAILED,
+                    error_code="LEASE_EXPIRED",
+                    error_message="Worker lease expired before the task completed.",
+                    finished_at=now,
+                )
+            )
             changed = session.execute(
                 update(task)
-                .where(
-                    task.status == TaskStatus.RUNNING,
-                    or_(
-                        task.worker_id.is_(None),
-                        task.lease_expires_at.is_(None),
-                        task.lease_expires_at <= now,
-                    ),
-                )
+                .where(task.id.in_(abandoned_ids))
                 .values(
                     status=TaskStatus.QUEUED, worker_id=None, lease_expires_at=None,
                     available_at=now, lease_generation=task.lease_generation + 1,
@@ -154,34 +182,106 @@ class DatabaseTaskQueue:
             else:
                 session.begin()
             now = _now()
-            claim_statement = (
-                select(ProcessingTaskModel)
-                .where(
-                    or_(
-                        and_(
-                            ProcessingTaskModel.status == TaskStatus.QUEUED,
-                            ProcessingTaskModel.available_at <= now,
-                        ),
-                        and_(
-                            ProcessingTaskModel.status == TaskStatus.RUNNING,
-                            ProcessingTaskModel.lease_expires_at.is_not(None),
-                            ProcessingTaskModel.lease_expires_at <= now,
+            claimable_condition = or_(
+                and_(
+                    ProcessingTaskModel.status == TaskStatus.QUEUED,
+                    ProcessingTaskModel.available_at <= now,
+                ),
+                and_(
+                    ProcessingTaskModel.status == TaskStatus.RUNNING,
+                    ProcessingTaskModel.lease_expires_at.is_not(None),
+                    ProcessingTaskModel.lease_expires_at <= now,
+                ),
+            )
+            lane_expr = sql_fair_queue_lane_expr()
+            band_expr = sql_priority_band_expr()
+            ranked_heads = (
+                select(
+                    ProcessingTaskModel.id.label("task_id"),
+                    lane_expr.label("lane_key"),
+                    band_expr.label("priority_band"),
+                    ProcessingTaskModel.priority.label("priority"),
+                    ProcessingTaskModel.available_at.label("available_at"),
+                    ProcessingTaskModel.created_at.label("created_at"),
+                    func.row_number()
+                    .over(
+                        partition_by=lane_expr,
+                        order_by=(
+                            band_expr.asc(),
+                            ProcessingTaskModel.priority.asc(),
+                            ProcessingTaskModel.available_at.asc(),
+                            ProcessingTaskModel.created_at.asc(),
+                            ProcessingTaskModel.id.asc(),
                         ),
                     )
+                    .label("rn"),
                 )
-                .order_by(
-                    ProcessingTaskModel.priority,
-                    ProcessingTaskModel.available_at,
-                    ProcessingTaskModel.created_at,
-                )
-                .limit(1)
+                .where(claimable_condition)
+                .subquery()
             )
-            if session.bind is not None and session.bind.dialect.name != "sqlite":
-                claim_statement = claim_statement.with_for_update(skip_locked=True)
-            task = session.scalar(claim_statement)
-            if task is None:
+            head_rows = session.execute(
+                select(
+                    ranked_heads.c.task_id,
+                    ranked_heads.c.lane_key,
+                    ranked_heads.c.priority_band,
+                    ranked_heads.c.priority,
+                    ranked_heads.c.available_at,
+                    ranked_heads.c.created_at,
+                ).where(ranked_heads.c.rn == 1)
+            ).all()
+            if not head_rows:
                 session.commit()
                 return None
+
+            in_flight_by_lane: dict[str, int] = {}
+            if len(head_rows) > 1:
+                in_flight_rows = session.execute(
+                    select(lane_expr.label("lane_key"), func.count().label("cnt"))
+                    .where(
+                        ProcessingTaskModel.status == TaskStatus.RUNNING,
+                        or_(
+                            ProcessingTaskModel.lease_expires_at.is_(None),
+                            ProcessingTaskModel.lease_expires_at > now,
+                        ),
+                    )
+                    .group_by(lane_expr)
+                ).all()
+                in_flight_by_lane = {
+                    str(row.lane_key): int(row.cnt) for row in in_flight_rows
+                }
+
+            dispatch_state = load_fair_dispatch_state(session)
+            sorted_heads = sorted(
+                head_rows,
+                key=lambda row: (
+                    int(row.priority_band),
+                    in_flight_by_lane.get(str(row.lane_key), 0),
+                    dispatch_state.lanes.get(str(row.lane_key), 0),
+                    int(row.priority),
+                    utc_sort_timestamp(row.available_at),
+                    utc_sort_timestamp(row.created_at),
+                    str(row.task_id),
+                ),
+            )
+            is_sqlite = session.bind is not None and session.bind.dialect.name == "sqlite"
+            task: ProcessingTaskModel | None = None
+            winner_lane: str | None = None
+            for candidate in sorted_heads:
+                fetch_statement = select(ProcessingTaskModel).where(
+                    ProcessingTaskModel.id == candidate.task_id,
+                    claimable_condition,
+                )
+                if not is_sqlite:
+                    fetch_statement = fetch_statement.with_for_update(skip_locked=True)
+                locked_task = session.scalar(fetch_statement)
+                if locked_task is not None:
+                    task = locked_task
+                    winner_lane = str(candidate.lane_key)
+                    break
+            if task is None or winner_lane is None:
+                session.commit()
+                return None
+            previous_status = task.status
             task.status = TaskStatus.RUNNING
             task.worker_id = worker_id
             task.started_at = task.started_at or now
@@ -190,6 +290,35 @@ class DatabaseTaskQueue:
             task.lease_generation += 1
             task.error_code = None
             task.error_message = None
+            if task.visibility != TaskVisibility.SYSTEM.value:
+                if previous_status == TaskStatus.RUNNING:
+                    session.execute(
+                        update(WorkerTaskExecutionModel)
+                        .where(
+                            WorkerTaskExecutionModel.task_id == task.id,
+                            WorkerTaskExecutionModel.status == TaskStatus.RUNNING,
+                        )
+                        .values(
+                            status=TaskStatus.FAILED,
+                            error_code="LEASE_EXPIRED",
+                            error_message="Worker lease expired before the task completed.",
+                            finished_at=now,
+                        )
+                    )
+                session.add(
+                    WorkerTaskExecutionModel(
+                        task_id=task.id,
+                        worker_id=worker_id,
+                        paper_id=task.paper_id,
+                        workspace_id=task.workspace_id,
+                        task_type=task.task_type,
+                        attempt_number=task.attempt_count,
+                        lease_generation=task.lease_generation,
+                        status=TaskStatus.RUNNING,
+                        started_at=now,
+                    )
+                )
+            record_fair_dispatch(session, dispatch_state, winner_lane)
             session.commit()
             return self._as_task(task)
         except BaseException:
@@ -283,13 +412,27 @@ class DatabaseTaskQueue:
                 from app.application.task_access import require_task_access
 
                 require_task_access(session, task)
+            finished_at = _now()
             task.status = TaskStatus.SUCCEEDED
             task.result_json = result or {}
-            task.finished_at = _now()
+            task.finished_at = finished_at
             task.lease_expires_at = None
             task.worker_id = None
             task.error_code = None
             task.error_message = None
+            session.execute(
+                update(WorkerTaskExecutionModel)
+                .where(
+                    WorkerTaskExecutionModel.task_id == task.id,
+                    WorkerTaskExecutionModel.lease_generation == expected_lease_generation,
+                )
+                .values(
+                    status=TaskStatus.SUCCEEDED,
+                    error_code=None,
+                    error_message=None,
+                    finished_at=finished_at,
+                )
+            )
             session.commit()
         except BaseException:
             session.rollback()
@@ -329,6 +472,7 @@ class DatabaseTaskQueue:
             if task.status == TaskStatus.CANCELLED:
                 session.commit()
                 return False
+            finished_at = _now()
             task.error_code = error_code[:64]
             task.error_message = redact_task_error_message(error_message)
             task.lease_expires_at = None
@@ -341,10 +485,23 @@ class DatabaseTaskQueue:
                     delay = base_delay + random.uniform(0, base_delay * 0.25)
                 else:
                     delay = min(300, max(0, retry_delay_seconds))
-                task.available_at = _now() + timedelta(seconds=delay)
+                task.available_at = finished_at + timedelta(seconds=delay)
             else:
                 task.status = TaskStatus.FAILED
-                task.finished_at = _now()
+                task.finished_at = finished_at
+            session.execute(
+                update(WorkerTaskExecutionModel)
+                .where(
+                    WorkerTaskExecutionModel.task_id == task.id,
+                    WorkerTaskExecutionModel.lease_generation == expected_lease_generation,
+                )
+                .values(
+                    status=TaskStatus.FAILED,
+                    error_code=task.error_code,
+                    error_message=task.error_message,
+                    finished_at=finished_at,
+                )
+            )
             session.commit()
             return will_retry
         except BaseException:
@@ -388,6 +545,12 @@ class DatabaseTaskQueue:
             task.attempt_count = max(0, task.attempt_count - 1)
             if task.attempt_count == 0:
                 task.started_at = None
+            session.execute(
+                delete(WorkerTaskExecutionModel).where(
+                    WorkerTaskExecutionModel.task_id == task.id,
+                    WorkerTaskExecutionModel.lease_generation == expected_lease_generation,
+                )
+            )
             session.commit()
             return True
         except BaseException:

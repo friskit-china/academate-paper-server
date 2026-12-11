@@ -7,6 +7,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.infrastructure.db.library_models import LibraryModel
 from app.infrastructure.db.models import (
     ApplicationSettingModel,
     InstallationStateModel,
@@ -20,6 +21,10 @@ from app.infrastructure.llm import DEFAULT_TRANSLATION_SYSTEM_PROMPT
 TRANSLATION_SYSTEM_PROMPT_KEY = "translation.system_prompt"
 AUTOMATIC_AI_REPAIR_ENABLED_KEY = "render_repair.automatic_ai_enabled"
 AUTOMATIC_TRANSLATION_ENABLED_KEY = "translation.automatic_enabled"
+LLM_PROVIDER_ROUTING_KEY = "llm.provider_routing"
+WORKER_LLM_CONCURRENCY_KEY = "worker.llm_concurrency"
+WORKER_LLM_CONCURRENCY_MIN = 1
+WORKER_LLM_CONCURRENCY_MAX = 8
 TRANSLATION_SYSTEM_PROMPT_MIN_LENGTH = 80
 TRANSLATION_SYSTEM_PROMPT_MAX_LENGTH = 8000
 ENTITY_ALIGNMENT_SYSTEM_PROMPT = (
@@ -316,8 +321,218 @@ def enabled_user_workspace_preferences(
             WorkspaceMembershipModel.user_id,
         )
     ).all()
+    if paper_id is not None:
+        from app.application.libraries import has_current_library_access
+
+        workspaces_with_libraries: dict[str, bool] = {}
+        filtered: list[UserWorkspacePreference] = []
+        for user_id, workspace_id, value in rows:
+            if value is not True:
+                continue
+            has_libraries = workspaces_with_libraries.get(workspace_id)
+            if has_libraries is None:
+                has_libraries = (
+                    session.scalar(
+                        select(LibraryModel.id)
+                        .where(LibraryModel.workspace_id == workspace_id)
+                        .limit(1)
+                    )
+                    is not None
+                )
+                workspaces_with_libraries[workspace_id] = has_libraries
+            if has_libraries and not has_current_library_access(
+                session,
+                user_id=user_id,
+                workspace_id=workspace_id,
+                paper_id=paper_id,
+                action="read",
+            ):
+                continue
+            filtered.append(UserWorkspacePreference(user_id=user_id, workspace_id=workspace_id))
+        return tuple(filtered)
     return tuple(
         UserWorkspacePreference(user_id=user_id, workspace_id=workspace_id)
         for user_id, workspace_id, value in rows
         if value is True
     )
+
+
+@dataclass(frozen=True, slots=True)
+class LlmProviderRouting:
+    default_credential_id: str | None = None
+    translation_credential_id: str | None = None
+    qa_credential_id: str | None = None
+    paper_map_credential_id: str | None = None
+    render_repair_credential_id: str | None = None
+
+    def credential_id_for(self, feature: str) -> str | None:
+        return {
+            "default": self.default_credential_id,
+            "translation": self.translation_credential_id,
+            "qa": self.qa_credential_id,
+            "paper_map": self.paper_map_credential_id,
+            "render_repair": self.render_repair_credential_id,
+        }.get(feature)
+
+    def as_dict(self) -> dict[str, str | None]:
+        return {
+            "default_credential_id": self.default_credential_id,
+            "translation_credential_id": self.translation_credential_id,
+            "qa_credential_id": self.qa_credential_id,
+            "paper_map_credential_id": self.paper_map_credential_id,
+            "render_repair_credential_id": self.render_repair_credential_id,
+        }
+
+
+def _clean_routing_id(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    return stripped if stripped and len(stripped) <= 64 else None
+
+
+def get_llm_provider_routing(session: Session, *, user_id: str) -> LlmProviderRouting:
+    raw = get_user_setting_value(
+        session,
+        user_id=user_id,
+        key=LLM_PROVIDER_ROUTING_KEY,
+        default=None,
+    )
+    if not isinstance(raw, dict):
+        return LlmProviderRouting()
+    return LlmProviderRouting(
+        default_credential_id=_clean_routing_id(raw.get("default_credential_id")),
+        translation_credential_id=_clean_routing_id(raw.get("translation_credential_id")),
+        qa_credential_id=_clean_routing_id(raw.get("qa_credential_id")),
+        paper_map_credential_id=_clean_routing_id(raw.get("paper_map_credential_id")),
+        render_repair_credential_id=_clean_routing_id(raw.get("render_repair_credential_id")),
+    )
+
+
+def save_llm_provider_routing(
+    session: Session,
+    routing: LlmProviderRouting,
+    *,
+    user_id: str,
+) -> LlmProviderRouting:
+    normalized = LlmProviderRouting(
+        default_credential_id=_clean_routing_id(routing.default_credential_id),
+        translation_credential_id=_clean_routing_id(routing.translation_credential_id),
+        qa_credential_id=_clean_routing_id(routing.qa_credential_id),
+        paper_map_credential_id=_clean_routing_id(routing.paper_map_credential_id),
+        render_repair_credential_id=_clean_routing_id(routing.render_repair_credential_id),
+    )
+    save_user_setting_value(
+        session,
+        user_id=user_id,
+        key=LLM_PROVIDER_ROUTING_KEY,
+        value=normalized.as_dict(),
+    )
+    return normalized
+
+
+def clear_credential_from_llm_routing(
+    session: Session,
+    *,
+    user_id: str,
+    credential_id: str,
+) -> bool:
+    current = get_llm_provider_routing(session, user_id=user_id)
+    updated = LlmProviderRouting(
+        default_credential_id=(
+            None
+            if current.default_credential_id == credential_id
+            else current.default_credential_id
+        ),
+        translation_credential_id=(
+            None
+            if current.translation_credential_id == credential_id
+            else current.translation_credential_id
+        ),
+        qa_credential_id=(
+            None if current.qa_credential_id == credential_id else current.qa_credential_id
+        ),
+        paper_map_credential_id=(
+            None
+            if current.paper_map_credential_id == credential_id
+            else current.paper_map_credential_id
+        ),
+        render_repair_credential_id=(
+            None
+            if current.render_repair_credential_id == credential_id
+            else current.render_repair_credential_id
+        ),
+    )
+    if updated == current:
+        return False
+    save_llm_provider_routing(session, updated, user_id=user_id)
+    return True
+
+
+def clear_credential_from_all_users_llm_routing(
+    session: Session,
+    *,
+    credential_id: str,
+    exclude_user_id: str | None = None,
+) -> int:
+    """Remove a deleted or unshared credential from every affected user's routing map."""
+    rows = session.scalars(
+        select(UserSettingModel).where(UserSettingModel.key == LLM_PROVIDER_ROUTING_KEY)
+    ).all()
+    cleared_count = 0
+    for row in rows:
+        if exclude_user_id and row.user_id == exclude_user_id:
+            continue
+        if clear_credential_from_llm_routing(
+            session,
+            user_id=row.user_id,
+            credential_id=credential_id,
+        ):
+            cleared_count += 1
+    return cleared_count
+
+
+def normalize_worker_llm_concurrency(value: int) -> int:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < WORKER_LLM_CONCURRENCY_MIN
+        or value > WORKER_LLM_CONCURRENCY_MAX
+    ):
+        raise ValueError(
+            "Worker LLM concurrency must be an integer between "
+            f"{WORKER_LLM_CONCURRENCY_MIN} and {WORKER_LLM_CONCURRENCY_MAX}."
+        )
+    return value
+
+
+def get_worker_llm_concurrency(session: Session, *, default: int = 1) -> int:
+    fallback = max(
+        WORKER_LLM_CONCURRENCY_MIN,
+        min(WORKER_LLM_CONCURRENCY_MAX, int(default)),
+    )
+    setting = session.get(ApplicationSettingModel, WORKER_LLM_CONCURRENCY_KEY)
+    if setting is None:
+        return fallback
+    try:
+        parsed = int(setting.value_text.strip())
+    except (AttributeError, TypeError, ValueError):
+        return fallback
+    if parsed < WORKER_LLM_CONCURRENCY_MIN or parsed > WORKER_LLM_CONCURRENCY_MAX:
+        return fallback
+    return parsed
+
+
+def save_worker_llm_concurrency(session: Session, concurrency: int) -> int:
+    normalized = normalize_worker_llm_concurrency(concurrency)
+    setting = session.get(ApplicationSettingModel, WORKER_LLM_CONCURRENCY_KEY)
+    if setting is None:
+        session.add(
+            ApplicationSettingModel(
+                key=WORKER_LLM_CONCURRENCY_KEY,
+                value_text=str(normalized),
+            )
+        )
+    else:
+        setting.value_text = str(normalized)
+    return normalized

@@ -138,11 +138,13 @@ class TaskLlmProviderFactory:
             raise CredentialReentryRequiredError
         resolved = self.credential_resolver.resolve(task)
         provider = resolved.provider.strip().lower()
+        api_format = getattr(resolved, "api_format", "openai_compatible")
         api_base = (resolved.api_base or "").strip()
         model = (resolved.model or "").strip()
         if not provider or not api_base or not model:
             raise CredentialReentryRequiredError
         api_key = resolved.api_key.reveal()
+        thinking_effort = getattr(resolved, "thinking_effort", "auto")
 
         if task.task_type == _TRANSLATION_TASK:
             return build_translator(
@@ -150,6 +152,8 @@ class TaskLlmProviderFactory:
                 model=model,
                 api_base=api_base,
                 provider=provider,
+                api_format=api_format,
+                thinking_effort=thinking_effort,
                 timeout_seconds=self.translation_timeout_seconds,
             )
         if task.task_type == _QA_TASK:
@@ -158,6 +162,8 @@ class TaskLlmProviderFactory:
                 model=model,
                 api_base=api_base,
                 provider=provider,
+                api_format=api_format,
+                thinking_effort=thinking_effort,
                 timeout_seconds=self.qa_timeout_seconds,
             )
         if task.task_type in _PAPER_MAP_TASKS:
@@ -166,6 +172,8 @@ class TaskLlmProviderFactory:
                 model=model,
                 api_base=api_base,
                 provider=provider,
+                api_format=api_format,
+                thinking_effort=thinking_effort,
                 timeout_seconds=self.paper_map_timeout_seconds,
             )
         return build_render_repair_client(
@@ -173,5 +181,7 @@ class TaskLlmProviderFactory:
             model=model,
             api_base=api_base,
             provider=provider,
+            api_format=api_format,
+            thinking_effort=thinking_effort,
             reasoning_effort=self.repair_reasoning_effort,
         )

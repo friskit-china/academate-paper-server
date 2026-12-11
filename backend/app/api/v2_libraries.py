@@ -20,8 +20,10 @@ from app.application.libraries import (
     ensure_default_library,
     has_library_import_receipt,
     import_into_library,
+    is_multi_user_installation,
     library_access_predicate,
     load_accessible_library_item,
+    personal_library_key,
     remove_entry,
     require_library,
     resolve_arxiv_import_version,
@@ -34,8 +36,14 @@ from app.domain.arxiv import (
     normalize_arxiv_identifier,
 )
 from app.domain.auth import Permission, RequestPrincipal
+from app.domain.enums import ReadingStatus
 from app.infrastructure.db.library_models import LibraryEntryModel, LibraryGrantModel, LibraryModel
-from app.infrastructure.db.models import LibraryItemModel, PaperModel, ProcessingTaskModel
+from app.infrastructure.db.models import (
+    LibraryItemModel,
+    PaperModel,
+    ProcessingTaskModel,
+    UserPaperPreferenceModel,
+)
 
 router = APIRouter(tags=["libraries"], dependencies=[Depends(resolve_request_principal)])
 
@@ -179,14 +187,26 @@ def _library_response(session, library: LibraryModel, principal: RequestPrincipa
         "id": library.id,
         "workspace_id": library.workspace_id,
         "name": library.name,
-        "is_default": library.key == "default",
+        "is_default": library.key in {"default", personal_library_key(principal.user_id)},
         "revision": library.revision,
         "permissions": permissions,
     }
 
 
-def _item_response(session, item, library_id):
+def _item_response(session, item, library_id, principal: RequestPrincipal):
     paper = session.get(PaperModel, item.paper_id)
+    if is_multi_user_installation(session):
+        preference = session.get(
+            UserPaperPreferenceModel,
+            (item.workspace_id, principal.user_id, item.paper_id),
+        )
+        reading_status = (
+            preference.reading_status if preference is not None else ReadingStatus.UNREAD
+        )
+        is_favorite = preference.is_favorite if preference is not None else False
+    else:
+        reading_status = item.reading_status
+        is_favorite = item.is_favorite
     return {
         "id": item.id,
         "paper_id": item.paper_id,
@@ -195,8 +215,8 @@ def _item_response(session, item, library_id):
         "arxiv_id": paper.arxiv_id,
         "arxiv_version": paper.arxiv_version,
         "processing_stage": paper.processing_stage,
-        "reading_status": item.reading_status,
-        "is_favorite": item.is_favorite,
+        "reading_status": reading_status,
+        "is_favorite": is_favorite,
     }
 
 
@@ -402,7 +422,9 @@ def list_items(
                 statement = statement.where(LibraryItemModel.id > after)
             rows = session.scalars(statement).all()
             return {
-                "items": [_item_response(session, row, library_id) for row in rows[:limit]],
+                "items": [
+                    _item_response(session, row, library_id, principal) for row in rows[:limit]
+                ],
                 "next_cursor": _next_cursor(rows, limit, scope),
             }
     except LibraryError as error:
@@ -439,7 +461,7 @@ def get_arxiv_versions(
             ).all()
             if not any(row.id == item_id for row in rows):
                 raise LibraryError("LIBRARY_ITEM_NOT_FOUND")
-            return arxiv_id, [_item_response(session, row, library_id) for row in rows]
+            return arxiv_id, [_item_response(session, row, library_id, principal) for row in rows]
 
     try:
         arxiv_id, versions = read_editions()
@@ -520,7 +542,7 @@ def import_item(
                 )
             ).all()
             result = {
-                "item": _item_response(session, item, library_id),
+                "item": _item_response(session, item, library_id, principal),
                 "created": created,
                 "job_ids": list(jobs),
             }
@@ -556,7 +578,7 @@ def get_item(item_id: str, request: Request, library_id: str | None = None):
         visible_library = session.scalar(statement)
         if not visible_library:
             raise HTTPException(404, detail={"code": "LIBRARY_ITEM_NOT_FOUND"})
-        return _item_response(session, item, visible_library)
+        return _item_response(session, item, visible_library, principal)
 
 
 @router.delete("/library-items/{item_id}", status_code=204)

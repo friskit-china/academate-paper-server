@@ -119,6 +119,10 @@ class EncryptedCredential:
     envelope: CipherEnvelope
     created_at: datetime
     updated_at: datetime
+    display_name: str | None = None
+    api_format: str = "openai_compatible"
+    thinking_effort: str | None = None
+    is_shared: bool = False
 
     @property
     def binding(self) -> CredentialBinding:

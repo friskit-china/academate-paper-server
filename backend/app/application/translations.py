@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session, selectinload, sessionmaker, with_loader_criteria
 
+from app.application.libraries import has_current_library_access
 from app.application.render_repairs import inline_latex_render_payload
 from app.application.settings import compose_translation_system_prompt
 from app.domain.enums import ProcessingStage, TaskStatus, TranslationStatus
@@ -21,6 +22,7 @@ from app.domain.translation import (
     extract_translation_units,
     translation_input_hash,
 )
+from app.infrastructure.db.library_models import LibraryModel
 from app.infrastructure.db.models import (
     ContentBlockModel,
     LibraryItemModel,
@@ -119,6 +121,22 @@ def translation_scope_has_library_access(
     """Verify that a task requester is active and owns the paper through its workspace."""
 
     _require_translation_scope(task_scope)
+    has_libraries = (
+        session.scalar(
+            select(LibraryModel.id)
+            .where(LibraryModel.workspace_id == task_scope.workspace_id)
+            .limit(1)
+        )
+        is not None
+    )
+    if has_libraries:
+        return has_current_library_access(
+            session,
+            user_id=task_scope.requested_by_user_id,
+            workspace_id=task_scope.workspace_id,
+            paper_id=paper_id,
+            action="read",
+        )
     return (
         session.scalar(
             select(LibraryItemModel.id)
@@ -774,6 +792,26 @@ def backfill_translation_tasks(
                 )
             ).all()
         )
+        has_libraries = (
+            session.scalar(
+                select(LibraryModel.id)
+                .where(LibraryModel.workspace_id == task_scope.workspace_id)
+                .limit(1)
+            )
+            is not None
+        )
+        if has_libraries:
+            paper_ids = [
+                paper_id
+                for paper_id in paper_ids
+                if has_current_library_access(
+                    session,
+                    user_id=task_scope.requested_by_user_id,
+                    workspace_id=task_scope.workspace_id,
+                    paper_id=paper_id,
+                    action="read",
+                )
+            ]
     totals = {"eligible": 0, "created": 0, "cached": 0}
     for paper_id in paper_ids:
         result = schedule_paper_translations(

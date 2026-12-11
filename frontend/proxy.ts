@@ -16,6 +16,7 @@ export const config = {
     "/papers/:path*",
     "/arxiv/:path*",
     "/settings/:path*",
+    "/admin/:path*",
     "/users/:path*",
     "/onboarding/:path*",
     "/developer-docs/:path*",

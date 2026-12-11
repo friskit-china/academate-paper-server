@@ -29,6 +29,7 @@ from app.infrastructure.latex.parser import (
     ParsedBlock,
     ParsedDocument,
     discover_root_file,
+    has_active_includegraphics,
     normalize_render_payload_with_preamble,
     parse_latex_project,
     prepare_includegraphics_assets,
@@ -39,9 +40,12 @@ from app.infrastructure.latex.pdf_document import (
     PDF_DOCUMENT_MAX_BYTES,
     PDF_DOCUMENT_MAX_PAGES,
     PDF_ONLY_READER_VERSION,
+    PDF_PREVIEW_DPI,
+    PDF_PREVIEW_MAX_BYTES,
     PDFDocumentError,
     PDFDocumentMetadata,
     inspect_pdf_document,
+    render_pdf_preview_png,
 )
 from app.infrastructure.latex.render_context import (
     RenderContext,
@@ -62,6 +66,7 @@ from app.infrastructure.latex.table_renderer import (
     normalize_table_latex_for_render,
     table_complexity_reasons,
     table_png_has_visible_geometry,
+    table_svg_dimensions,
     table_svg_has_visible_geometry,
 )
 
@@ -71,6 +76,7 @@ __all__ = [
     "ParsedBlock",
     "ParsedDocument",
     "discover_root_file",
+    "has_active_includegraphics",
     "normalize_render_payload_with_preamble",
     "parse_latex_project",
     "prepare_includegraphics_assets",
@@ -92,9 +98,12 @@ __all__ = [
     "PDF_DOCUMENT_MAX_BYTES",
     "PDF_DOCUMENT_MAX_PAGES",
     "PDF_ONLY_READER_VERSION",
+    "PDF_PREVIEW_DPI",
+    "PDF_PREVIEW_MAX_BYTES",
     "PDFDocumentError",
     "PDFDocumentMetadata",
     "inspect_pdf_document",
+    "render_pdf_preview_png",
     "RenderContext",
     "build_render_context",
     "extract_declared_packages",
@@ -120,5 +129,6 @@ __all__ = [
     "normalize_table_latex_for_render",
     "table_complexity_reasons",
     "table_png_has_visible_geometry",
+    "table_svg_dimensions",
     "table_svg_has_visible_geometry",
 ]

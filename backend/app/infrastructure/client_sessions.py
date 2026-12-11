@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.domain.users import PERSONAL_ACCOUNT, normalized_username
@@ -443,6 +444,16 @@ class ClientSessionService:
                 family.client_kind,
             )
             self.validate_binding_in_session(session, binding, now, client_kind=client_kind)
+            if now - _aware_utc(family.last_seen_at) >= timedelta(minutes=5):
+                try:
+                    session.execute(
+                        update(ClientSessionModel)
+                        .where(ClientSessionModel.id == family.id)
+                        .values(last_seen_at=now)
+                    )
+                    session.commit()
+                except OperationalError:
+                    session.rollback()
             return binding
 
     def validate_binding_in_session(

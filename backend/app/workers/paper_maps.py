@@ -5,6 +5,10 @@ from typing import Any
 from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from app.application.libraries import (
+    has_current_library_access,
+    is_multi_user_installation,
+)
 from app.application.paper_maps import (
     PAPER_MAP_ANSWER_PROMPT_VERSION,
     PAPER_MAP_ANSWER_SYSTEM_PROMPT,
@@ -51,14 +55,27 @@ def _map_task_identity(task: QueuedTask) -> tuple[str, int]:
 
 
 def _workspace_task_scope(task: QueuedTask) -> tuple[str, str]:
-    if task.visibility is not TaskVisibility.WORKSPACE_DERIVED:
-        raise PaperMapTaskError("Paper map tasks require workspace-derived visibility.")
+    if task.visibility not in {
+        TaskVisibility.USER_PRIVATE,
+        TaskVisibility.WORKSPACE_DERIVED,
+    }:
+        raise PaperMapTaskError(
+            "Paper map tasks require user-private or workspace-derived visibility."
+        )
     if task.workspace_id is None or task.requested_by_user_id is None:
         raise PaperMapTaskError("Paper map task ownership is incomplete.")
-    expected = TaskScope.workspace_derived(
-        workspace_id=task.workspace_id,
-        requested_by_user_id=task.requested_by_user_id,
-        credential_id=task.credential_id,
+    expected = (
+        TaskScope.user_private(
+            workspace_id=task.workspace_id,
+            requested_by_user_id=task.requested_by_user_id,
+            credential_id=task.credential_id,
+        )
+        if task.visibility is TaskVisibility.USER_PRIVATE
+        else TaskScope.workspace_derived(
+            workspace_id=task.workspace_id,
+            requested_by_user_id=task.requested_by_user_id,
+            credential_id=task.credential_id,
+        )
     )
     if task.scope_key != expected.scope_key:
         raise PaperMapTaskError("Paper map task scope is inconsistent.")
@@ -70,7 +87,19 @@ def _scoped_paper(
     *,
     paper_id: str,
     workspace_id: str,
+    requested_by_user_id: str | None = None,
 ) -> PaperModel | None:
+    if (
+        requested_by_user_id is not None
+        and is_multi_user_installation(session)
+        and not has_current_library_access(
+            session,
+            user_id=requested_by_user_id,
+            workspace_id=workspace_id,
+            paper_id=paper_id,
+        )
+    ):
+        return None
     return session.scalar(
         select(PaperModel)
         .join(LibraryItemModel, LibraryItemModel.paper_id == PaperModel.id)
@@ -129,12 +158,14 @@ def plan_paper_map(
             select(PaperMapModel).where(
                 PaperMapModel.id == map_id,
                 PaperMapModel.workspace_id == workspace_id,
+                PaperMapModel.requested_by_user_id == requested_by_user_id,
             )
         )
         paper = _scoped_paper(
             session,
             paper_id=task.paper_id,
             workspace_id=workspace_id,
+            requested_by_user_id=requested_by_user_id,
         )
         if (
             paper_map is None
@@ -171,6 +202,7 @@ def plan_paper_map(
             session,
             paper_map,
             workspace_id=workspace_id,
+            requested_by_user_id=requested_by_user_id,
             token_budget=context_token_budget,
             max_output_tokens=max_output_tokens,
         )
@@ -201,6 +233,7 @@ def plan_paper_map(
             session,
             paper_id=task.paper_id,
             workspace_id=workspace_id,
+            requested_by_user_id=requested_by_user_id,
         )
         if (
             paper_map is None
@@ -381,7 +414,7 @@ def answer_map_question(
     context_token_budget: int,
     max_output_tokens: int,
 ) -> dict[str, Any]:
-    workspace_id, _requested_by_user_id = _workspace_task_scope(task)
+    workspace_id, requested_by_user_id = _workspace_task_scope(task)
     if task.paper_id is None or generator is None:
         raise PaperMapProviderError(
             "Paper map generation requires a configured provider.",
@@ -397,13 +430,14 @@ def answer_map_question(
         if not _requester_is_workspace_member(
             session,
             workspace_id=workspace_id,
-            requested_by_user_id=task.requested_by_user_id,
+            requested_by_user_id=requested_by_user_id,
         ):
             raise PaperMapTaskError("The paper map task requester is not a workspace member.")
         paper_map = session.scalar(
             select(PaperMapModel).where(
                 PaperMapModel.id == map_id,
                 PaperMapModel.workspace_id == workspace_id,
+                PaperMapModel.requested_by_user_id == requested_by_user_id,
             )
         )
         question = session.scalar(
@@ -416,6 +450,7 @@ def answer_map_question(
             session,
             paper_id=task.paper_id,
             workspace_id=workspace_id,
+            requested_by_user_id=requested_by_user_id,
         )
         if (
             question is None
@@ -442,6 +477,7 @@ def answer_map_question(
             session,
             question,
             workspace_id=workspace_id,
+            requested_by_user_id=requested_by_user_id,
             token_budget=context_token_budget,
             max_output_tokens=max_output_tokens,
         )
@@ -458,13 +494,14 @@ def answer_map_question(
         if not _requester_is_workspace_member(
             session,
             workspace_id=workspace_id,
-            requested_by_user_id=task.requested_by_user_id,
+            requested_by_user_id=requested_by_user_id,
         ):
             raise PaperMapTaskError("The paper map task requester changed before publication.")
         paper_map = session.scalar(
             select(PaperMapModel).where(
                 PaperMapModel.id == map_id,
                 PaperMapModel.workspace_id == workspace_id,
+                PaperMapModel.requested_by_user_id == requested_by_user_id,
             )
         )
         question = session.scalar(
@@ -477,6 +514,7 @@ def answer_map_question(
             session,
             paper_id=task.paper_id,
             workspace_id=workspace_id,
+            requested_by_user_id=requested_by_user_id,
         )
         if (
             question is None
@@ -631,7 +669,7 @@ def mark_paper_map_failure(
     will_retry: bool,
 ) -> None:
     try:
-        workspace_id, _requested_by_user_id = _workspace_task_scope(task)
+        workspace_id, requested_by_user_id = _workspace_task_scope(task)
     except PaperMapTaskError:
         return
     map_id = str(task.payload.get("map_id", ""))
@@ -643,6 +681,7 @@ def mark_paper_map_failure(
                 select(PaperMapModel).where(
                     PaperMapModel.id == map_id,
                     PaperMapModel.workspace_id == workspace_id,
+                    PaperMapModel.requested_by_user_id == requested_by_user_id,
                 )
             )
             question = session.scalar(
@@ -683,6 +722,7 @@ def mark_paper_map_failure(
                 select(PaperMapModel).where(
                     PaperMapModel.id == map_id,
                     PaperMapModel.workspace_id == workspace_id,
+                    PaperMapModel.requested_by_user_id == requested_by_user_id,
                 )
             )
             if paper_map is None or paper_map.generation != generation:

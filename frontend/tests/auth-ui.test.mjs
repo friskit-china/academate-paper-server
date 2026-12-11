@@ -104,6 +104,7 @@ test("authenticated Server runtime provides a Chinese login flow with onboarding
   assert.equal((form.match(/getWebSessionStatus\(\)/g) ?? []).length, 2);
   assert.match(form, /authenticatedLandingPath\(status\)/);
   assert.match(form, /setPassword\(""\)/);
+  assert.doesNotMatch(form, /placeholder=/);
   assert.doesNotMatch(form, /localStorage|sessionStorage|document\.cookie/);
   assert.match(api, /auth\/sessions/);
   assert.match(api, /auth\/status/);
@@ -252,6 +253,24 @@ test("navigation guard orders setup, login, onboarding, then the target", async 
     environment: ENVIRONMENT,
     fetchImplementation: targetFetch.fetchImplementation,
   }), null);
+
+  const memberAdminFetch = guardFetch();
+  for (const adminPath of ["/admin", "/users"]) {
+    const deniedAdmin = await guardAuthenticatedNavigation(navigationRequest(adminPath), {
+      environment: ENVIRONMENT,
+      fetchImplementation: memberAdminFetch.fetchImplementation,
+    });
+    assert.equal(deniedAdmin.status, 307);
+    assert.equal(deniedAdmin.headers.get("location"), "http://localhost:3000/library");
+  }
+
+  const adminFetch = guardFetch({
+    session: { ...COMPLETED_SESSION, can_manage_users: true, can_manage_invitations: true },
+  });
+  assert.equal(await guardAuthenticatedNavigation(navigationRequest("/admin"), {
+    environment: ENVIRONMENT,
+    fetchImplementation: adminFetch.fetchImplementation,
+  }), null);
 });
 
 test("invalid sessions clear both cookies while malformed authority responses return 503", async () => {
@@ -299,12 +318,12 @@ test("valid guard hops carry only server service authority and the opaque cookie
   }
 });
 
-test("proxy matches every protected route including users and onboarding", async () => {
+test("proxy matches every protected route including admin, users and onboarding", async () => {
   const proxy = await readFile(new URL("../proxy.ts", import.meta.url), "utf8");
   assert.match(proxy, /guardAuthenticatedNavigation\(request\)/);
   assert.match(proxy, /NextResponse\.next\(\)/);
   assert.doesNotMatch(proxy, /x-user-id|x-workspace-id|RequestPrincipal\(/);
-  for (const path of ["library", "papers", "arxiv", "settings", "users", "onboarding"]) {
+  for (const path of ["library", "papers", "arxiv", "settings", "admin", "users", "onboarding"]) {
     assert.match(proxy, new RegExp(`/${path}/:path\\*`));
   }
 });

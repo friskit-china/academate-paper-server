@@ -9,14 +9,19 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import and_, exists, or_, select
+from sqlalchemy import and_, exists, or_, select, update
 
 from app.api.dependencies import require_request_permission, resolve_request_principal
 from app.application.libraries import ensure_default_library, paper_access_predicate
 from app.domain.auth import Permission, RequestPrincipal
 from app.domain.enums import TaskStatus
 from app.domain.tasks import TaskVisibility
-from app.infrastructure.db.models import PaperModel, ProcessingTaskModel, UserLlmCredentialModel
+from app.infrastructure.db.models import (
+    PaperModel,
+    ProcessingTaskModel,
+    UserLlmCredentialModel,
+    WorkerTaskExecutionModel,
+)
 from app.infrastructure.db.sync_models import JobCancellationModel
 from app.infrastructure.tasks.database import DatabaseTaskQueue
 
@@ -92,6 +97,12 @@ def visible_jobs(principal: RequestPrincipal):
             and_(
                 ProcessingTaskModel.visibility == TaskVisibility.WORKSPACE_DERIVED,
                 ProcessingTaskModel.workspace_id == principal.active_workspace_id,
+                or_(
+                    ProcessingTaskModel.task_type.not_in(
+                        ("PLAN_PAPER_MAP", "ANSWER_MAP_QUESTION")
+                    ),
+                    ProcessingTaskModel.requested_by_user_id == principal.user_id,
+                ),
             ),
             and_(
                 ProcessingTaskModel.visibility == TaskVisibility.USER_PRIVATE,
@@ -236,7 +247,9 @@ def retry_job(
                 if task.credential_id
                 else None
             )
-            if credential is None or credential.user_id != principal.user_id:
+            if credential is None or (
+                credential.user_id != principal.user_id and not credential.is_shared
+            ):
                 raise HTTPException(409, detail={"code": "JOB_CREDENTIAL_UNAVAILABLE"})
             service = getattr(request.app.state, "credential_service", None)
             if service is None:
@@ -292,5 +305,18 @@ def cancel_job(
         task.finished_at = now
         task.error_code = "CANCELLED"
         task.error_message = None
+        session.execute(
+            update(WorkerTaskExecutionModel)
+            .where(
+                WorkerTaskExecutionModel.task_id == task.id,
+                WorkerTaskExecutionModel.status == TaskStatus.RUNNING,
+            )
+            .values(
+                status=TaskStatus.CANCELLED,
+                error_code="CANCELLED",
+                error_message=None,
+                finished_at=now,
+            )
+        )
         session.commit()
         return job_response(task)

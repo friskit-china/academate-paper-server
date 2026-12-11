@@ -161,9 +161,17 @@ export async function guardAuthenticatedNavigation(
         ? null
         : navigationRedirect(browserOrigin, "/onboarding");
     }
-    return pathname === "/onboarding"
-      ? navigationRedirect(browserOrigin, "/library")
-      : null;
+    if (pathname === "/onboarding") {
+      return navigationRedirect(browserOrigin, "/library");
+    }
+    const isAdminRoute = pathname === "/admin"
+      || pathname.startsWith("/admin/")
+      || pathname === "/users"
+      || pathname.startsWith("/users/");
+    if (isAdminRoute && !(session.can_manage_users || session.can_manage_invitations)) {
+      return navigationRedirect(browserOrigin, "/library");
+    }
+    return null;
   } catch {
     return authenticationUnavailable();
   }

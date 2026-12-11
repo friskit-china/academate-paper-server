@@ -149,6 +149,7 @@ test("authenticated Server registers login only after a persistent installation 
   assert.equal(isRouteRegistered(ready, "/register"), true);
   assert.equal(isRouteRegistered(ready, "/onboarding"), true);
   assert.equal(isRouteRegistered(ready, "/library"), true);
+  assert.equal(isRouteRegistered(ready, "/admin"), true);
   assert.equal(isRouteRegistered(ready, "/users"), true);
   assert.equal(isRouteRegistered(ready, "/local-launch"), false);
 
@@ -167,6 +168,8 @@ test("authenticated Server registers login only after a persistent installation 
   assert.notEqual(automaticSingleUser, null);
   assert.equal(automaticSingleUser.capabilities.automatic_owner_session, true);
   assert.equal(isRouteRegistered(automaticSingleUser, "/login"), true);
+  assert.equal(isRouteRegistered(automaticSingleUser, "/admin"), false);
+  assert.equal(isRouteRegistered(automaticSingleUser, "/users"), false);
 });
 
 test("capability decoder rejects old schemas and incoherent persisted modes", () => {
@@ -233,6 +236,7 @@ test("registration, invitations, and user management are an atomic READY MULTI_U
   assert.equal(isServerOnlyUiRegistered(enabled, "register"), true);
   assert.equal(isServerOnlyUiRegistered(enabled, "invite"), true);
   assert.equal(isServerOnlyUiRegistered(enabled, "users"), true);
+  assert.equal(isServerOnlyUiRegistered(enabled, "adminConsole"), true);
 
   for (const key of ["registration", "invitations", "user_management"]) {
     assert.equal(parseRuntimeCapabilities({

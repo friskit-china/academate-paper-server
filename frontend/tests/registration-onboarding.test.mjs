@@ -49,14 +49,15 @@ test("registration form has only self-registration fields and sends the exact pu
   const page = await readFile(new URL("../app/register/page.tsx", import.meta.url), "utf8");
   const api = await readFile(new URL("../app/api.ts", import.meta.url), "utf8");
 
-  assert.equal((form.match(/<input/g) ?? []).length, 4);
-  for (const field of ["用户名", "显示名称", "密码", "再次输入密码"]) {
+  assert.equal((form.match(/<input/g) ?? []).length, 3);
+  for (const field of ["用户名", "密码", "再次输入密码"]) {
     assert.match(form, new RegExp(field));
   }
+  assert.doesNotMatch(form, /显示名称/);
   assert.match(form, /consumeInvitationTokenFragment\(window\.location, window\.history\)/);
   assert.match(form, /invite_token: inviteToken/);
-  assert.match(form, /username: username\.trim\(\)/);
-  assert.match(form, /display_name: displayName\.trim\(\)/);
+  assert.match(form, /username: trimmedUsername/);
+  assert.match(form, /display_name: trimmedUsername/);
   assert.match(form, /window\.location\.replace\("\/onboarding"\)/);
   assert.doesNotMatch(form, /window\.(?:localStorage|sessionStorage)|console\.|document\.cookie/);
   assert.doesNotMatch(form, /workspace_id|group_id|permission|initial_password/);
@@ -81,27 +82,23 @@ test("registration form has only self-registration fields and sends the exact pu
 test("registration draft validation handles passwords locally without broadening the payload", () => {
   const valid = {
     username: "reader",
-    displayName: "研究者",
     password: "twelve-chars-or-more",
     passwordConfirmation: "twelve-chars-or-more",
   };
   assert.equal(validateRegistrationDraft(valid), null);
   assert.match(validateRegistrationDraft({ ...valid, username: "ab" }), /3 至 64/);
   assert.match(validateRegistrationDraft({ ...valid, username: "-reader" }), /字母或数字开头/);
-  assert.match(validateRegistrationDraft({ ...valid, displayName: " " }), /显示名称/);
-  assert.match(validateRegistrationDraft({ ...valid, displayName: "两行\n名称" }), /单行文字/);
   assert.match(validateRegistrationDraft({ ...valid, password: "short", passwordConfirmation: "short" }), /12 至 1024/);
   assert.match(validateRegistrationDraft({ ...valid, passwordConfirmation: "different-password" }), /不一致/);
 });
 
 test("personal onboarding supports optional credentials and validates only entered secrets", () => {
   const skipped = {
-    displayName: "读者",
     configureLlm: false,
     credential: { provider: "", api_key: "", api_base: null, model: null },
   };
+  assert.equal(validateOnboardingStep(0, skipped), null);
   assert.equal(validateOnboardingStep(1, skipped), null);
-  assert.equal(validateOnboardingStep(2, skipped), null);
   assert.equal(onboardingCredentialPayload(skipped), null);
 
   const configured = {
@@ -114,14 +111,14 @@ test("personal onboarding supports optional credentials and validates only enter
       model: " model-a ",
     },
   };
-  assert.equal(validateOnboardingStep(2, configured), null);
+  assert.equal(validateOnboardingStep(1, configured), null);
   assert.deepEqual(onboardingCredentialPayload(configured), {
     provider: "provider",
     api_key: "secret-value",
     api_base: "https://llm.example/v1",
     model: "model-a",
   });
-  assert.match(validateOnboardingStep(2, {
+  assert.match(validateOnboardingStep(1, {
     ...configured,
     credential: { ...configured.credential, api_base: "file:///tmp/key" },
   }), /HTTP\(S\)/);
@@ -135,7 +132,6 @@ test("Chinese onboarding is self-scoped, resumable, masked, and idempotent-facin
 
   for (const copy of [
     "先完成你的个人设置",
-    "个人资料",
     "个人 LLM",
     "使用偏好",
     "自动翻译",
@@ -143,10 +139,10 @@ test("Chinese onboarding is self-scoped, resumable, masked, and idempotent-facin
     "检查你的个人设置",
     "保存并进入文库",
   ]) assert.match(implementation, new RegExp(copy));
+  assert.doesNotMatch(implementation, /显示名称/);
   assert.match(wizard, /getOnboardingStatus\(\)/);
-  assert.match(wizard, /readOnly value=\{status\.username\}/);
   assert.match(wizard, /completeOnboarding\(\{/);
-  assert.match(wizard, /display_name: displayName\.trim\(\)/);
+  assert.match(wizard, /display_name: status\.username/);
   assert.match(wizard, /credential: onboardingCredentialPayload\(draft\)/);
   assert.match(wizard, /maskSecret\(credential\.api_key, true\)/);
   assert.match(wizard, /setCredential\(\{ \.\.\.EMPTY_PERSONAL_CREDENTIAL \}\)/);

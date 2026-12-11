@@ -67,7 +67,6 @@ export function LoginForm({ personal }: { personal: boolean }) {
           autoFocus
           disabled={checkingSession || submitting}
           maxLength={128}
-          placeholder="admin"
           onChange={(event) => setUsername(event.target.value)}
           required
           value={username}

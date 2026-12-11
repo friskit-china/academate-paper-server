@@ -1,18 +1,15 @@
 import type { OnboardingCredentialWrite } from "../api";
-import { validateDisplayName } from "../account-validation.ts";
 
 export const ONBOARDING_STEPS = [
   "欢迎",
-  "个人资料",
   "个人 LLM",
   "使用偏好",
   "确认",
 ] as const;
 
-export const ONBOARDING_REVIEW_STEP = 4;
+export const ONBOARDING_REVIEW_STEP = 3;
 
 export type OnboardingDraft = Readonly<{
-  displayName: string;
   configureLlm: boolean;
   credential: OnboardingCredentialWrite;
 }>;
@@ -38,10 +35,7 @@ export function validateOnboardingStep(
   step: number,
   draft: OnboardingDraft,
 ): string | null {
-  if (step === 1) {
-    return validateDisplayName(draft.displayName);
-  }
-  if (step === 2 && draft.configureLlm) {
+  if (step === 1 && draft.configureLlm) {
     if (!/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(draft.credential.provider.trim())) {
       return "服务商标识需要是 1 至 64 个字母、数字、点、下划线或连字符。";
     }

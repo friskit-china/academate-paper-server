@@ -167,24 +167,34 @@ class DatabaseWorkerHeartbeatStore:
                 row.worker_id = None
                 session.commit()
 
-    def latest(self) -> WorkerHeartbeat | None:
-        with self._session_factory() as session:
-            row = session.scalar(
-                select(ProcessingTaskModel)
-                .where(ProcessingTaskModel.task_type == WORKER_HEARTBEAT_TASK_TYPE)
-                .order_by(ProcessingTaskModel.finished_at.desc())
-                .limit(1)
-            )
-            if row is None or row.result_json is None:
-                return None
-            summary: dict[str, Any] = row.result_json
+    @staticmethod
+    def _parse_row(row: ProcessingTaskModel) -> WorkerHeartbeat | None:
+        if row.result_json is None:
+            return None
+        summary: dict[str, Any] = row.result_json
         from app.domain.os_adapters import ToolchainCapability
 
+        def _parse_optional_dt(raw: object) -> datetime | None:
+            if not isinstance(raw, str) or not raw:
+                return None
+            parsed = datetime.fromisoformat(raw)
+            return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+        started_at = _parse_optional_dt(summary.get("started_at"))
+        if started_at is None and row.started_at is not None:
+            started_at = (
+                row.started_at.replace(tzinfo=UTC)
+                if row.started_at.tzinfo is None
+                else row.started_at.astimezone(UTC)
+            )
+        observed_at = datetime.fromisoformat(str(summary["observed_at"]))
+        if observed_at.tzinfo is None:
+            observed_at = observed_at.replace(tzinfo=UTC)
         return WorkerHeartbeat(
             schema_version=int(summary["schema_version"]),
             instance_id=str(summary["instance_id"]),
             state=WorkerRuntimeState(str(summary["state"])),
-            observed_at=datetime.fromisoformat(str(summary["observed_at"])),
+            observed_at=observed_at,
             accepting_tasks=bool(summary["accepting_tasks"]),
             active_tasks=int(summary["active_tasks"]),
             task_capacity=int(summary["task_capacity"]),
@@ -192,4 +202,40 @@ class DatabaseWorkerHeartbeatStore:
                 ToolchainCapability(str(value))
                 for value in summary.get("runtime_capabilities", [])
             ),
+            started_at=started_at,
+            last_work_at=_parse_optional_dt(summary.get("last_work_at")),
         )
+
+    def list_recent(self, *, limit: int = 64) -> list[WorkerHeartbeat]:
+        with self._session_factory() as session:
+            rows = session.scalars(
+                select(ProcessingTaskModel)
+                .where(ProcessingTaskModel.task_type == WORKER_HEARTBEAT_TASK_TYPE)
+                .order_by(ProcessingTaskModel.finished_at.desc())
+                .limit(limit)
+            ).all()
+        heartbeats: list[WorkerHeartbeat] = []
+        for row in rows:
+            parsed = self._parse_row(row)
+            if parsed is not None:
+                heartbeats.append(parsed)
+        return heartbeats
+
+    def latest(self) -> WorkerHeartbeat | None:
+        recent = self.list_recent(limit=16)
+        if not recent:
+            return None
+        newest = recent[0]
+        if newest.state is WorkerRuntimeState.READY and newest.accepting_tasks:
+            return newest
+        # When multiple workers exist and one stops cleanly, prefer another freshly READY worker
+        # so readiness probes stay stable instead of blipping on the departing worker's STOPPED row.
+        for candidate in recent[1:]:
+            if (
+                candidate.instance_id != newest.instance_id
+                and candidate.state is WorkerRuntimeState.READY
+                and candidate.accepting_tasks
+                and (newest.observed_at - candidate.observed_at).total_seconds() <= 15.0
+            ):
+                return candidate
+        return newest

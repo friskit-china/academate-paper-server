@@ -3249,6 +3249,196 @@ def _resolve_asset(
     }
 
 
+_INCLUDEGRAPHICS_RE = re.compile(r"\\includegraphics(?:\s*\[[^\]]*\])?\s*\{([^{}]+)\}")
+_INCLUDEGRAPHICS_TOKEN_RE = re.compile(r"\\includegraphics(?![A-Za-z@])")
+_LAZY_DEF_MACRO_RE = re.compile(r"\\(?:g?def)(?![A-Za-z@])\s*\\(?P<name>[A-Za-z@]+)")
+_CONTROL_SEQUENCE_RE = re.compile(r"\\([A-Za-z@]+)(?![A-Za-z@])")
+_CSNAME_REFERENCE_RE = re.compile(r"\\(?:csname|@nameuse)\s*\{?\s*([A-Za-z@]+)")
+
+
+def _is_unescaped_command(text: str, start: int) -> bool:
+    slash_count = 0
+    cursor = start - 1
+    while cursor >= 0 and text[cursor] == "\\":
+        slash_count += 1
+        cursor -= 1
+    return slash_count % 2 == 0
+
+
+def _lazy_macro_definition_spans(
+    masked_text: str,
+) -> list[tuple[str, bool, int, int, int, int]]:
+    """Return ``(name, is_redefinition, def_start, def_end, body_start, body_end)`` spans.
+
+    TeX stores ``\\newcommand`` / ``\\renewcommand`` / ``\\providecommand`` /
+    ``\\DeclareRobustCommand`` / ``\\NewDocumentCommand`` / ``\\def`` / ``\\gdef`` bodies without
+    expanding them until invoked. ``\\edef`` and ``\\xdef`` expand eagerly and are intentionally
+    excluded here.
+    """
+    candidates: list[tuple[int, str, re.Match[str]]] = [
+        (match.start(), "command", match) for match in _MACRO_DEFINITION_RE.finditer(masked_text)
+    ]
+    candidates.extend(
+        (match.start(), "def", match) for match in _LAZY_DEF_MACRO_RE.finditer(masked_text)
+    )
+    candidates.extend(
+        (match.start(), "document-command", match)
+        for match in _DOCUMENT_COMMAND_DEFINITION_RE.finditer(masked_text)
+    )
+    candidates.sort(key=lambda item: item[0])
+
+    spans: list[tuple[str, bool, int, int, int, int]] = []
+    min_pos = 0
+    for start, syntax, match in candidates:
+        if start < min_pos or not _is_unescaped_command(masked_text, start):
+            continue
+        cursor = _skip_whitespace(masked_text, match.end())
+        is_redefinition = False
+        try:
+            if syntax == "command":
+                name = match.group("name")
+                is_redefinition = match.group("kind") == "renewcommand"
+                if cursor < len(masked_text) and masked_text[cursor] == "[":
+                    _, cursor = _read_optional_argument(masked_text, cursor)
+                    cursor = _skip_whitespace(masked_text, cursor)
+                if cursor < len(masked_text) and masked_text[cursor] == "[":
+                    _, cursor = _read_optional_argument(masked_text, cursor)
+                    cursor = _skip_whitespace(masked_text, cursor)
+                if cursor >= len(masked_text) or masked_text[cursor] != "{":
+                    continue
+                body_start = cursor + 1
+                _, def_end = _read_argument(masked_text, cursor)
+            elif syntax == "document-command":
+                is_redefinition = match.group("kind") == "RenewDocumentCommand"
+                target = _read_macro_target(masked_text, cursor)
+                if target is None:
+                    continue
+                name, cursor = target
+                cursor = _skip_whitespace(masked_text, cursor)
+                if cursor >= len(masked_text) or masked_text[cursor] != "{":
+                    continue
+                _, cursor = _read_argument(masked_text, cursor)
+                cursor = _skip_whitespace(masked_text, cursor)
+                if cursor >= len(masked_text) or masked_text[cursor] != "{":
+                    continue
+                body_start = cursor + 1
+                _, def_end = _read_argument(masked_text, cursor)
+            else:
+                name = match.group("name")
+                scan = match.end()
+                valid = True
+                while scan < len(masked_text) and masked_text[scan] != "{":
+                    if masked_text[scan] == "}" or masked_text[scan : scan + 2] == "\n\n":
+                        valid = False
+                        break
+                    if masked_text[scan] == "\\" and scan + 1 < len(masked_text):
+                        scan += 2
+                        continue
+                    scan += 1
+                if not valid or scan >= len(masked_text) or masked_text[scan] != "{":
+                    continue
+                body_start = scan + 1
+                _, def_end = _read_argument(masked_text, scan)
+        except LatexParseError:
+            continue
+        spans.append((name, is_redefinition, start, def_end, body_start, def_end - 1))
+        min_pos = def_end
+    return spans
+
+
+def _unused_macro_definition_spans(
+    masked_text: str,
+) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
+    """Return ``(unused_new_spans, unused_redef_spans)`` unreachable from active body text."""
+    definitions = _lazy_macro_definition_spans(masked_text)
+    if not definitions:
+        return [], []
+
+    residual_chars = list(masked_text)
+    bodies_by_name: dict[str, list[str]] = {}
+    for name, _is_redef, def_start, def_end, body_start, body_end in definitions:
+        for idx in range(def_start, def_end):
+            residual_chars[idx] = " "
+        bodies_by_name.setdefault(name, []).append(masked_text[body_start:body_end])
+    residual = "".join(residual_chars)
+
+    used_macros: set[str] = {
+        match.group(1)
+        for match in _CONTROL_SEQUENCE_RE.finditer(residual)
+        if _is_unescaped_command(residual, match.start())
+    }
+    used_macros.update(match.group(1) for match in _CSNAME_REFERENCE_RE.finditer(residual))
+
+    pending = [name for name in used_macros if name in bodies_by_name]
+    while pending:
+        current = pending.pop()
+        for body in bodies_by_name[current]:
+            referenced = {
+                match.group(1)
+                for match in _CONTROL_SEQUENCE_RE.finditer(body)
+                if _is_unescaped_command(body, match.start())
+            }
+            referenced.update(match.group(1) for match in _CSNAME_REFERENCE_RE.finditer(body))
+            for ref in referenced:
+                if ref not in used_macros:
+                    used_macros.add(ref)
+                    if ref in bodies_by_name:
+                        pending.append(ref)
+
+    unused_new: list[tuple[int, int]] = []
+    unused_redef: list[tuple[int, int]] = []
+    for name, is_redef, def_start, def_end, _body_start, _body_end in definitions:
+        if name not in used_macros:
+            (unused_redef if is_redef else unused_new).append((def_start, def_end))
+    return unused_new, unused_redef
+
+
+def _offset_in_spans(offset: int, spans: list[tuple[int, int]]) -> bool:
+    return any(start <= offset < end for start, end in spans)
+
+
+def _scan_includegraphics_references(
+    content: str,
+) -> list[tuple[re.Match[str], bool]]:
+    """Return ``(match, required)`` pairs on comment-masked content (1:1 offsets with ``content``).
+
+    Matches inside ``%`` comments or uninvoked ``\\newcommand`` / ``\\providecommand`` / ``\\def``
+    definitions are omitted. Matches inside uninvoked ``\\renewcommand`` definitions are retained
+    with ``required=False`` so manifest-backed hook overrides still stage without failing preflight
+    when an unused override mentions an absent file.
+    """
+    if r"\includegraphics" not in content:
+        return []
+    masked = _mask_comment_bodies_for_tex(content)
+    unused_new, unused_redef = _unused_macro_definition_spans(masked)
+    results: list[tuple[re.Match[str], bool]] = []
+    for match in _INCLUDEGRAPHICS_RE.finditer(masked):
+        pos = match.start()
+        if not _is_unescaped_command(masked, pos):
+            continue
+        if _offset_in_spans(pos, unused_new):
+            continue
+        required = not _offset_in_spans(pos, unused_redef)
+        results.append((match, required))
+    return results
+
+
+def has_active_includegraphics(content: str) -> bool:
+    """Return True when ``content`` has an ``\\includegraphics`` outside comments/unused macros."""
+    if r"\includegraphics" not in content:
+        return False
+    masked = _mask_comment_bodies_for_tex(content)
+    unused_new, unused_redef = _unused_macro_definition_spans(masked)
+    for match in _INCLUDEGRAPHICS_TOKEN_RE.finditer(masked):
+        pos = match.start()
+        if not _is_unescaped_command(masked, pos):
+            continue
+        if _offset_in_spans(pos, unused_new) or _offset_in_spans(pos, unused_redef):
+            continue
+        return True
+    return False
+
+
 def _figure_assets(
     content: str,
     *,
@@ -3258,7 +3448,7 @@ def _figure_assets(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     resolved: list[dict[str, Any]] = []
     missing: list[str] = []
-    for match in re.finditer(r"\\includegraphics(?:\s*\[[^\]]*\])?\s*\{([^{}]+)\}", content):
+    for match, required in _scan_includegraphics_references(content):
         target = match.group(1)
         asset = _resolve_asset(
             target,
@@ -3267,7 +3457,8 @@ def _figure_assets(
             graphic_paths=graphic_paths,
         )
         if asset is None:
-            missing.append(target)
+            if required:
+                missing.append(target)
         elif asset not in resolved:
             resolved.append(asset)
     return resolved, missing
@@ -3280,19 +3471,29 @@ def prepare_includegraphics_assets(
     manifest: dict[str, Any],
     preamble: str = "",
 ) -> tuple[str, list[dict[str, Any]], list[str]]:
-    """Resolve and rewrite includegraphics targets against the source manifest.
+    """Resolve and rewrite active includegraphics targets against the source manifest.
 
     Rendering happens in an isolated temporary directory rather than the expanded
     source tree. Rewriting each safe target to its canonical manifest path lets
     the caller stage only the referenced files while preserving graphicspath,
-    extension-less references, and nested source-file layouts.
+    extension-less references, and nested source-file layouts. References inside
+    TeX ``%`` comments or uninvoked lazy macro definitions are ignored so dead
+    helper macros (e.g. unused ``\\newcommand{\\newicon}{\\includegraphics{...}}``)
+    do not falsely block rendering when TeX itself never expands them.
     """
+    references = _scan_includegraphics_references(content)
+    if not references:
+        return content, [], []
     assets = _asset_index(manifest)
     graphic_paths = _graphic_paths(preamble)
     resolved: list[dict[str, Any]] = []
     missing: list[str] = []
+    chunks: list[str] = []
+    cursor = 0
 
-    def replace(match: re.Match[str]) -> str:
+    for match, required in references:
+        chunks.append(content[cursor : match.start()])
+        command = content[match.start() : match.end()]
         target = match.group(1)
         asset = _resolve_asset(
             target,
@@ -3301,22 +3502,24 @@ def prepare_includegraphics_assets(
             graphic_paths=graphic_paths,
         )
         if asset is None:
-            missing.append(target)
-            return match.group(0)
-        manifest_item = assets[asset["path"]]
-        render_item = {
-            **asset,
-            "storage_key": manifest_item.get("storage_key"),
-            "requested_path": target,
-        }
-        if not any(item["path"] == render_item["path"] for item in resolved):
-            resolved.append(render_item)
-        command = match.group(0)
-        argument_start = command.rfind("{")
-        return f"{command[: argument_start + 1]}{asset['path']}}}"
+            if required:
+                missing.append(target)
+            chunks.append(command)
+        else:
+            manifest_item = assets[asset["path"]]
+            render_item = {
+                **asset,
+                "storage_key": manifest_item.get("storage_key"),
+                "requested_path": target,
+            }
+            if not any(item["path"] == render_item["path"] for item in resolved):
+                resolved.append(render_item)
+            argument_start = command.rfind("{")
+            chunks.append(f"{command[: argument_start + 1]}{asset['path']}}}")
+        cursor = match.end()
 
-    pattern = re.compile(r"\\includegraphics(?:\s*\[[^\]]*\])?\s*\{([^{}]+)\}")
-    return pattern.sub(replace, content), resolved, missing
+    chunks.append(content[cursor:])
+    return "".join(chunks), resolved, missing
 
 
 def _split_latex(value: str, separator: str) -> list[str]:

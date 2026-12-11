@@ -501,6 +501,23 @@ class WorkspaceInvitationModel(Base):
     workspace: Mapped[WorkspaceModel] = relationship(back_populates="invitations")
 
 
+class WorkspaceInvitationSecretModel(Base):
+    __tablename__ = "workspace_invitation_secrets"
+
+    invitation_id: Mapped[str] = mapped_column(
+        ForeignKey("workspace_invitations.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    encryption_algorithm: Mapped[str] = mapped_column(String(64), nullable=False)
+    key_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now_utc, onupdate=now_utc
+    )
+
+
 class SiteSettingModel(Base):
     __tablename__ = "site_settings"
 
@@ -558,6 +575,7 @@ class UserLlmCredentialModel(Base):
     __tablename__ = "user_llm_credentials"
     __table_args__ = (
         Index("ix_user_llm_credentials_user_provider", "user_id", "provider"),
+        Index("ix_user_llm_credentials_shared", "is_shared"),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
@@ -565,8 +583,22 @@ class UserLlmCredentialModel(Base):
         ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    display_name: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    api_format: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="openai_compatible",
+        server_default="openai_compatible",
+    )
     api_base: Mapped[str | None] = mapped_column(Text)
     model: Mapped[str | None] = mapped_column(String(128))
+    thinking_effort: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    is_shared: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default="0",
+    )
     ciphertext: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     nonce: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
     encryption_algorithm: Mapped[str] = mapped_column(String(64), nullable=False)
@@ -866,6 +898,42 @@ class LibraryItemModel(Base):
     paper: Mapped[PaperModel] = relationship(back_populates="library_items")
     last_read_block: Mapped[ContentBlockModel | None] = relationship(
         back_populates="last_read_library_items"
+    )
+
+
+class UserPaperPreferenceModel(Base):
+    __tablename__ = "user_paper_preferences"
+    __table_args__ = (
+        Index(
+            "ix_user_paper_preferences_user_workspace",
+            "workspace_id",
+            "user_id",
+            "is_favorite",
+            "pinned_at",
+        ),
+    )
+
+    workspace_id: Mapped[str] = mapped_column(
+        ForeignKey("workspaces.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    paper_id: Mapped[str] = mapped_column(
+        ForeignKey("papers.id", ondelete="CASCADE"), primary_key=True
+    )
+    reading_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=ReadingStatus.UNREAD
+    )
+    is_favorite: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    pinned_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_read_block_id: Mapped[str | None] = mapped_column(
+        ForeignKey("content_blocks.id", ondelete="SET NULL")
+    )
+    last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=now_utc, onupdate=now_utc
     )
 
 
@@ -1262,13 +1330,15 @@ class PaperMapModel(Base):
     __table_args__ = (
         UniqueConstraint(
             "workspace_id",
+            "requested_by_user_id",
             "paper_id",
             "generation",
-            name="uq_paper_maps_workspace_paper_generation",
+            name="uq_paper_maps_workspace_user_paper_generation",
         ),
         Index(
-            "ix_paper_maps_workspace_current",
+            "ix_paper_maps_user_current",
             "workspace_id",
+            "requested_by_user_id",
             "paper_id",
             "generation",
             "status",
@@ -1544,6 +1614,38 @@ class ProcessingTaskModel(Base):
     paper: Mapped[PaperModel | None] = relationship(back_populates="tasks")
 
 
+class WorkerTaskExecutionModel(Base):
+    __tablename__ = "worker_task_executions"
+    __table_args__ = (
+        UniqueConstraint(
+            "task_id",
+            "lease_generation",
+            name="uq_worker_task_executions_task_lease",
+        ),
+        Index("ix_worker_task_executions_worker_started", "worker_id", "started_at"),
+        Index("ix_worker_task_executions_worker_status", "worker_id", "status"),
+        Index("ix_worker_task_executions_started", "started_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    task_id: Mapped[str] = mapped_column(
+        ForeignKey("processing_tasks.id", ondelete="CASCADE"), nullable=False
+    )
+    worker_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    paper_id: Mapped[str | None] = mapped_column(ForeignKey("papers.id", ondelete="SET NULL"))
+    workspace_id: Mapped[str | None] = mapped_column(String(36))
+    task_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    lease_generation: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=TaskStatus.RUNNING
+    )
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    error_message: Mapped[str | None] = mapped_column(Text)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now_utc)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 @event.listens_for(Session, "before_flush")
 def _enforce_diagnostic_secret_boundaries(
     session: Session,
@@ -1556,6 +1658,13 @@ def _enforce_diagnostic_secret_boundaries(
         if isinstance(candidate, ProcessingTaskModel):
             require_secret_free_task_data(candidate.payload_json, field_name="payload")
             require_secret_free_task_data(candidate.result_json, field_name="result")
+            candidate.error_code = sanitize_diagnostic_identifier(
+                candidate.error_code,
+                max_chars=64,
+            )
+            if candidate.error_message is not None:
+                candidate.error_message = redact_task_error_message(candidate.error_message)
+        elif isinstance(candidate, WorkerTaskExecutionModel):
             candidate.error_code = sanitize_diagnostic_identifier(
                 candidate.error_code,
                 max_chars=64,

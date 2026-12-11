@@ -69,13 +69,13 @@ export const serverOnlyUiRegistrations = [
 export type ServerOnlyUiRegistration = (typeof serverOnlyUiRegistrations)[number];
 
 export type NavigationRegistration = Readonly<{
-  id: "library" | "settings" | "users";
-  href: "/library" | "/settings" | "/users";
-  label: "Library" | "Settings" | "用户";
+  id: "library" | "settings" | "admin";
+  href: "/library" | "/settings" | "/admin";
+  label: "Library" | "Settings" | "后台管理";
 }>;
 
 export type RouteRegistration = Readonly<{
-  id: "home" | "setup" | "login" | "register" | "onboarding" | "localLaunch" | "library" | "settings" | "users" | "paper" | "arxivImport";
+  id: "home" | "setup" | "login" | "register" | "onboarding" | "localLaunch" | "library" | "settings" | "admin" | "users" | "paper" | "arxivImport";
   path: string;
   match: "exact" | "single-segment" | "catch-all";
   navigation?: NavigationRegistration;
@@ -98,11 +98,16 @@ const onboardingRoute: RouteRegistration = {
   path: "/onboarding",
   match: "exact",
 };
+const adminRoute: RouteRegistration = {
+  id: "admin",
+  path: "/admin",
+  match: "exact",
+  navigation: { id: "admin", href: "/admin", label: "后台管理" },
+};
 const usersRoute: RouteRegistration = {
   id: "users",
   path: "/users",
   match: "exact",
-  navigation: { id: "users", href: "/users", label: "用户" },
 };
 
 const readyRouteRegistry: readonly RouteRegistration[] = [
@@ -294,7 +299,7 @@ export function isServerOnlyUiRegistered(
     case "workspaceSwitcher":
       return manifest.capabilities.workspace_switching;
     case "adminConsole":
-      return manifest.capabilities.user_management && manifest.capabilities.group_management;
+      return manifest.capabilities.user_management || manifest.capabilities.invitations;
   }
 }
 
@@ -320,7 +325,7 @@ export function getRegisteredRoutes(
     ...(manifest.capabilities.registration ? [registerRoute] : []),
     ...(
       manifest.capabilities.user_management || manifest.capabilities.invitations
-        ? [usersRoute]
+        ? [adminRoute, usersRoute]
         : []
     ),
   ];

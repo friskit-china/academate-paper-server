@@ -117,8 +117,10 @@ from app.infrastructure.latex import (
     LatexFigureRenderer,
     LatexTableRenderer,
     PDFDocumentError,
+    PDFDocumentMetadata,
     TableRenderError,
     figure_requires_latex_render,
+    has_active_includegraphics,
     inspect_pdf_document,
     materialize_citation_segment,
     normalize_figure_latex_for_render,
@@ -177,8 +179,12 @@ _TASK_VISIBILITY_MATRIX: dict[str, frozenset[TaskVisibility]] = {
         {TaskVisibility.WORKSPACE_DERIVED, TaskVisibility.USER_PRIVATE}
     ),
     ANSWER_QUESTION: frozenset({TaskVisibility.USER_PRIVATE}),
-    PLAN_PAPER_MAP: frozenset({TaskVisibility.WORKSPACE_DERIVED}),
-    ANSWER_MAP_QUESTION: frozenset({TaskVisibility.WORKSPACE_DERIVED}),
+    PLAN_PAPER_MAP: frozenset(
+        {TaskVisibility.WORKSPACE_DERIVED, TaskVisibility.USER_PRIVATE}
+    ),
+    ANSWER_MAP_QUESTION: frozenset(
+        {TaskVisibility.WORKSPACE_DERIVED, TaskVisibility.USER_PRIVATE}
+    ),
 }
 
 
@@ -789,7 +795,7 @@ def enqueue_missing_table_render_tasks(
             source_latex = str(block.source_payload_json.get("latex", "")).strip()
             if not source_latex:
                 continue
-            requires_raster = bool(re.search(r"\\includegraphics\b", source_latex))
+            requires_raster = has_active_includegraphics(source_latex)
             table_render = (
                 block.render_payload_json.get("table_render", {})
                 if isinstance(block.render_payload_json, dict)
@@ -1758,6 +1764,43 @@ def parse_source(
                 "error": str(exc),
                 "viewer": "native-pdf-v1",
             }
+    pdf_figure_metadata_cache: dict[str, PDFDocumentMetadata | None] = {}
+    for block in document.blocks:
+        if block.block_type != "FIGURE":
+            continue
+        raw_assets = block.render_payload.get("assets")
+        if not isinstance(raw_assets, list):
+            continue
+        for asset in raw_assets:
+            if not isinstance(asset, dict) or asset.get("mime_type") != "application/pdf":
+                continue
+            asset_path = str(asset.get("path", ""))
+            manifest_item = manifest_files.get(asset_path)
+            storage_key = (
+                str(manifest_item.get("storage_key", ""))
+                if isinstance(manifest_item, dict)
+                else ""
+            )
+            if not storage_key:
+                continue
+            if storage_key not in pdf_figure_metadata_cache:
+                try:
+                    with storage.get(storage_key) as pdf_stream:
+                        pdf_figure_metadata_cache[storage_key] = _inspect_pdf_with_toolchain(
+                            pdf_stream,
+                            pdfinfo_command=(
+                                toolchain_commands.pdfinfo if toolchain_commands else "pdfinfo"
+                            ),
+                        )
+                except (PDFDocumentError, OSError):
+                    pdf_figure_metadata_cache[storage_key] = None
+            metadata = pdf_figure_metadata_cache[storage_key]
+            if metadata is not None:
+                asset["page_count"] = metadata.page_count
+                if metadata.page_width_points is not None:
+                    asset["page_width_points"] = metadata.page_width_points
+                if metadata.page_height_points is not None:
+                    asset["page_height_points"] = metadata.page_height_points
     renderable_tables = [
         block
         for block in document.blocks
@@ -2475,16 +2518,16 @@ def render_table(
     )
     try:
         render_source_latex = source_latex
-        if re.search(r"\\includegraphics\b", source_latex):
-            if loaded_manifest is None:
-                raise TableRenderError(
-                    "The table references an image, but its source manifest is unavailable.",
-                    repair_eligible=False,
-                    repair_ineligible_reason=(
-                        "The source manifest must be recovered before this table can render; "
-                        "AI repair cannot recreate a missing runtime asset."
-                    ),
-                )
+        if has_active_includegraphics(source_latex) and loaded_manifest is None:
+            raise TableRenderError(
+                "The table references an image, but its source manifest is unavailable.",
+                repair_eligible=False,
+                repair_ineligible_reason=(
+                    "The source manifest must be recovered before this table can render; "
+                    "AI repair cannot recreate a missing runtime asset."
+                ),
+            )
+        if loaded_manifest is not None and r"\includegraphics" in source_latex:
             render_source_latex, resolved_assets, missing_assets = prepare_includegraphics_assets(
                 source_latex,
                 root_file=root_file,
@@ -2650,6 +2693,14 @@ def render_table(
                     "path": asset_name,
                     "mime_type": artifact.mime_type,
                     "byte_size": len(artifact.content),
+                    **(
+                        {
+                            "width_points": artifact.width_points,
+                            "height_points": artifact.height_points,
+                        }
+                        if artifact.width_points is not None and artifact.height_points is not None
+                        else {}
+                    ),
                     **({"scope": "workspace"} if replacement_owner is not None else {}),
                 },
                 "compiler": artifact.compiler,
@@ -2827,11 +2878,19 @@ def render_figure(
     )
     try:
         render_source_latex = source_latex
-        if re.search(r"\\includegraphics\b", source_latex) and not parameterized_graphics:
-            if loaded_manifest is None:
-                raise FigureRenderError(
-                    "The figure references an image, but its source manifest is unavailable."
-                )
+        if (
+            has_active_includegraphics(source_latex)
+            and not parameterized_graphics
+            and loaded_manifest is None
+        ):
+            raise FigureRenderError(
+                "The figure references an image, but its source manifest is unavailable."
+            )
+        if (
+            loaded_manifest is not None
+            and not parameterized_graphics
+            and r"\includegraphics" in source_latex
+        ):
             render_source_latex, resolved_assets, missing_assets = prepare_includegraphics_assets(
                 source_latex,
                 root_file=root_file,
@@ -3094,7 +3153,7 @@ def render_latex_block(
         source_latex=source_latex,
         max_asset_count=TABLE_RENDER_MAX_ASSET_COUNT,
         max_asset_bytes=TABLE_RENDER_MAX_ASSET_BYTES,
-        include_graphics=re.search(r"\\includegraphics\b", source_latex) is not None,
+        include_graphics=has_active_includegraphics(source_latex),
     )
     try:
         artifact = renderer.render(
@@ -3154,6 +3213,14 @@ def render_latex_block(
                     "path": asset_name,
                     "mime_type": artifact.mime_type,
                     "byte_size": len(artifact.content),
+                    **(
+                        {
+                            "width_points": artifact.width_points,
+                            "height_points": artifact.height_points,
+                        }
+                        if artifact.width_points is not None and artifact.height_points is not None
+                        else {}
+                    ),
                 },
                 "compiler": artifact.compiler,
                 "renderer_version": LATEX_BLOCK_RENDERER_VERSION,

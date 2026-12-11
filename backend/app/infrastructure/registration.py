@@ -4,7 +4,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -24,6 +24,7 @@ from app.infrastructure.db.models import (
     UserOnboardingStateModel,
     WebSessionModel,
     WorkspaceInvitationModel,
+    WorkspaceInvitationSecretModel,
     WorkspaceMembershipModel,
 )
 
@@ -152,6 +153,11 @@ class DatabaseRegistrationRepository(RegistrationRepository):
             invitation.redeemed_at = provisioning.created_at
             invitation.redeemed_by_user_id = user.id
             invitation.updated_at = provisioning.created_at
+            session.execute(
+                delete(WorkspaceInvitationSecretModel).where(
+                    WorkspaceInvitationSecretModel.invitation_id == invitation.id
+                )
+            )
             session.add(web_session)
             session.flush()
             session.commit()

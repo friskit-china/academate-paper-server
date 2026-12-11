@@ -50,6 +50,8 @@ class ManagedUser:
     is_installation_owner: bool
     created_at: datetime
     updated_at: datetime
+    paper_count: int = 0
+    last_active_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

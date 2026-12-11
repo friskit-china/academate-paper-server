@@ -15,6 +15,12 @@ from app.api.dependencies import require_request_permission, resolve_request_pri
 from app.api.v1 import paper_maps, papers
 from app.api.v1.runtime import RuntimeCapabilitiesResponse
 from app.application.runtime import APPLICATION_VERSION, DATABASE_SCHEMA_REVISION
+from app.application.settings import (
+    WORKER_LLM_CONCURRENCY_MAX,
+    WORKER_LLM_CONCURRENCY_MIN,
+    get_worker_llm_concurrency,
+    save_worker_llm_concurrency,
+)
 from app.application.task_access import TaskAccessRevoked
 from app.domain.auth import Permission
 from app.domain.enums import TaskStatus
@@ -29,6 +35,19 @@ from app.infrastructure.db.models import (
     ProcessingTaskModel,
     UserModel,
     WorkspaceMembershipModel,
+)
+from app.infrastructure.runtime_dashboard import (
+    collect_workers_status,
+    collect_workspace_overview,
+    list_admin_tasks,
+    list_worker_task_executions,
+    load_worker_task_stats,
+    serialize_managed_worker,
+)
+from app.infrastructure.tasks.fair_queue import sql_fair_queue_lane_expr
+from app.infrastructure.worker_pool_control import (
+    WorkerPoolControlClient,
+    WorkerPoolControlError,
 )
 from app.infrastructure.worker_runtime import DatabaseWorkerHeartbeatStore
 
@@ -93,11 +112,54 @@ def capabilities(request: Request):
     }
 
 
+def _require_persisted_admin(request: Request) -> None:
+    principal = require_request_permission(request, Permission.USER_MANAGE)
+    with request.app.state.session_factory() as session:
+        current = request.app.state.identity_provider.resolve_principal_in_session(
+            session,
+            user_id=principal.user_id,
+            workspace_id=principal.active_workspace_id,
+        )
+        if not current.has(Permission.USER_MANAGE):
+            raise HTTPException(403, detail={"code": "FORBIDDEN"})
+
+
+def _worker_control_client(request: Request) -> WorkerPoolControlClient | None:
+    client = getattr(request.app.state, "worker_pool_control", None)
+    return client if isinstance(client, WorkerPoolControlClient) else None
+
+
+def _worker_stale_threshold(request: Request) -> float:
+    return max(15.0, float(request.app.state.settings.worker_heartbeat_seconds) * 3)
+
+
+def _effective_worker_llm_concurrency(request: Request) -> int:
+    default = request.app.state.settings.translation_concurrency
+    with request.app.state.session_factory() as session:
+        return get_worker_llm_concurrency(session, default=default)
+
+
+class AdminWorkerConcurrencyUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    llm_concurrency: int = Field(
+        ge=WORKER_LLM_CONCURRENCY_MIN,
+        le=WORKER_LLM_CONCURRENCY_MAX,
+    )
+
+
+class AdminWorkerConcurrencyResponse(BaseModel):
+    llm_concurrency: int
+    min_llm_concurrency: int
+    max_llm_concurrency: int
+
+
 @router.get("/admin/runtime", dependencies=[Depends(resolve_request_principal)])
 def runtime(request: Request, response: Response):
     from datetime import UTC
 
-    require_request_permission(request, Permission.USER_MANAGE)
+    principal = require_request_permission(request, Permission.USER_MANAGE)
+    now = datetime.now(UTC)
     with request.app.state.session_factory() as session:
         oldest_queued = session.scalar(
             select(func.min(ProcessingTaskModel.created_at)).where(
@@ -113,7 +175,30 @@ def runtime(request: Request, response: Response):
             )
             .group_by(ProcessingTaskModel.status)
         ).all()
+        active_queued_lanes = int(
+            session.scalar(
+                select(func.count(func.distinct(sql_fair_queue_lane_expr()))).where(
+                    ProcessingTaskModel.visibility != "SYSTEM",
+                    ProcessingTaskModel.status == TaskStatus.QUEUED,
+                )
+            )
+            or 0
+        )
+        overview = collect_workspace_overview(
+            session,
+            workspace_id=principal.active_workspace_id,
+            now=now,
+        )
     heartbeat = DatabaseWorkerHeartbeatStore(request.app.state.session_factory).latest()
+    workers = collect_workers_status(
+        request.app.state.session_factory,
+        control_client=_worker_control_client(request),
+        stale_after_seconds=_worker_stale_threshold(request),
+        default_capacity=_effective_worker_llm_concurrency(request),
+        now=now,
+    )
+    metrics_collector = getattr(request.app.state, "server_metrics", None)
+    system_load = metrics_collector.snapshot().to_dict() if metrics_collector is not None else None
     response.headers["Cache-Control"] = "no-store"
     return {
         "schema": revision,
@@ -125,7 +210,7 @@ def runtime(request: Request, response: Response):
             max(
                 0,
                 (
-                    datetime.now(UTC)
+                    now
                     - (
                         oldest_queued.replace(tzinfo=UTC)
                         if oldest_queued.tzinfo is None
@@ -136,7 +221,192 @@ def runtime(request: Request, response: Response):
             if oldest_queued
             else None
         ),
+        "overview": overview,
+        "system_load": system_load,
+        "workers": workers,
+        "scheduler": {
+            "policy": "per_user_fair_queue",
+            "active_queued_lanes": active_queued_lanes,
+        },
     }
+
+
+@router.get("/admin/workers", dependencies=[Depends(resolve_request_principal)])
+def list_admin_workers(request: Request, response: Response):
+    require_request_permission(request, Permission.USER_MANAGE)
+    workers = collect_workers_status(
+        request.app.state.session_factory,
+        control_client=_worker_control_client(request),
+        stale_after_seconds=_worker_stale_threshold(request),
+        default_capacity=_effective_worker_llm_concurrency(request),
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return workers
+
+
+@router.put(
+    "/admin/workers/concurrency",
+    response_model=AdminWorkerConcurrencyResponse,
+    dependencies=[Depends(resolve_request_principal)],
+)
+def update_admin_worker_concurrency(
+    payload: AdminWorkerConcurrencyUpdateRequest,
+    request: Request,
+    response: Response,
+):
+    _require_persisted_admin(request)
+    with request.app.state.session_factory() as session:
+        saved = save_worker_llm_concurrency(session, payload.llm_concurrency)
+        session.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return AdminWorkerConcurrencyResponse(
+        llm_concurrency=saved,
+        min_llm_concurrency=WORKER_LLM_CONCURRENCY_MIN,
+        max_llm_concurrency=WORKER_LLM_CONCURRENCY_MAX,
+    )
+
+
+@router.post(
+    "/admin/workers",
+    status_code=201,
+    dependencies=[Depends(resolve_request_principal)],
+)
+def start_admin_worker(request: Request, response: Response):
+    _require_persisted_admin(request)
+    control = _worker_control_client(request)
+    if control is None:
+        raise HTTPException(
+            503,
+            detail={
+                "code": "WORKER_SUPERVISOR_UNAVAILABLE",
+                "message": "Worker process supervisor is unavailable in this runtime.",
+            },
+        )
+    try:
+        process = control.start_worker()
+    except WorkerPoolControlError as error:
+        if error.code == "MAX_WORKERS_REACHED":
+            raise HTTPException(
+                409,
+                detail={"code": error.code, "message": error.message},
+            ) from None
+        raise HTTPException(
+            503,
+            detail={"code": error.code, "message": error.message},
+        ) from None
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "worker": serialize_managed_worker(
+            process,
+            default_capacity=_effective_worker_llm_concurrency(request),
+            stale_after_seconds=_worker_stale_threshold(request),
+        )
+    }
+
+
+@router.post(
+    "/admin/workers/{worker_id}/stop",
+    dependencies=[Depends(resolve_request_principal)],
+)
+def stop_admin_worker(worker_id: str, request: Request, response: Response):
+    _require_persisted_admin(request)
+    control = _worker_control_client(request)
+    if control is None:
+        raise HTTPException(
+            503,
+            detail={
+                "code": "WORKER_SUPERVISOR_UNAVAILABLE",
+                "message": "Worker process supervisor is unavailable in this runtime.",
+            },
+        )
+    try:
+        process = control.stop_worker(worker_id)
+    except WorkerPoolControlError as error:
+        if error.code == "WORKER_NOT_FOUND":
+            raise HTTPException(
+                404,
+                detail={"code": error.code, "message": "Worker process was not found."},
+            ) from None
+        if error.code == "INVALID_WORKER_ID":
+            raise HTTPException(
+                400,
+                detail={"code": error.code, "message": error.message},
+            ) from None
+        raise HTTPException(
+            503,
+            detail={"code": error.code, "message": error.message},
+        ) from None
+    heartbeats = DatabaseWorkerHeartbeatStore(request.app.state.session_factory).list_recent(
+        limit=64
+    )
+    heartbeat = next((item for item in heartbeats if item.instance_id == process.worker_id), None)
+    with request.app.state.session_factory() as session:
+        task_stats = load_worker_task_stats(session, [process.worker_id]).get(process.worker_id)
+    response.headers["Cache-Control"] = "no-store"
+    return {
+        "worker": serialize_managed_worker(
+            process,
+            heartbeat=heartbeat,
+            task_stats=task_stats,
+            default_capacity=_effective_worker_llm_concurrency(request),
+            stale_after_seconds=_worker_stale_threshold(request),
+        )
+    }
+
+
+@router.get(
+    "/admin/workers/{worker_id}/tasks",
+    dependencies=[Depends(resolve_request_principal)],
+)
+def get_admin_worker_tasks(
+    worker_id: str,
+    request: Request,
+    response: Response,
+    page: Annotated[int, Query(ge=1, le=10000)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+):
+    require_request_permission(request, Permission.USER_MANAGE)
+    normalized_worker_id = worker_id.strip()
+    if not normalized_worker_id or len(normalized_worker_id) > 128:
+        raise HTTPException(
+            400,
+            detail={"code": "INVALID_WORKER_ID", "message": "worker_id is invalid."},
+        )
+    with request.app.state.session_factory() as session:
+        result = list_worker_task_executions(
+            session,
+            worker_id=normalized_worker_id,
+            page=page,
+            page_size=page_size,
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return result
+
+
+@router.get(
+    "/admin/tasks",
+    dependencies=[Depends(resolve_request_principal)],
+)
+def get_admin_tasks(
+    request: Request,
+    response: Response,
+    page: Annotated[int, Query(ge=1, le=10000)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 20,
+    status: Literal["QUEUED", "RUNNING", "SUCCEEDED", "FAILED", "CANCELLED"] | None = None,
+    worker_id: Annotated[str | None, Query(max_length=128)] = None,
+):
+    require_request_permission(request, Permission.USER_MANAGE)
+    normalized_worker_id = worker_id.strip() if worker_id and worker_id.strip() else None
+    with request.app.state.session_factory() as session:
+        result = list_admin_tasks(
+            session,
+            page=page,
+            page_size=page_size,
+            status=status,
+            worker_id=normalized_worker_id,
+        )
+    response.headers["Cache-Control"] = "no-store"
+    return result
 
 
 @router.get("/admin/audit-events", dependencies=[Depends(resolve_request_principal)])

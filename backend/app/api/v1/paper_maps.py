@@ -153,12 +153,13 @@ class PaperMapMutationResponse(BaseModel):
     edge: PaperMapEdgeResponse | None = None
 
 
-def _map_query(map_id: str, workspace_id: str):
+def _map_query(map_id: str, workspace_id: str, user_id: str):
     return (
         select(PaperMapModel)
         .where(
             PaperMapModel.id == map_id,
             PaperMapModel.workspace_id == workspace_id,
+            PaperMapModel.requested_by_user_id == user_id,
         )
         .options(
             selectinload(PaperMapModel.questions),
@@ -232,6 +233,7 @@ def _current_map_for_node(
         .where(
             PaperMapNodeModel.id == node_id,
             PaperMapModel.workspace_id == principal.active_workspace_id,
+            PaperMapModel.requested_by_user_id == principal.user_id,
         )
     ).one_or_none()
     if row is None:
@@ -243,6 +245,7 @@ def _current_map_for_node(
         session,
         paper_map.paper_id,
         workspace_id=principal.active_workspace_id,
+        user_id=principal.user_id,
     )
     if current is None or current.id != paper_map.id:
         raise HTTPException(status_code=409, detail="This node belongs to an older map.")
@@ -260,6 +263,7 @@ def _current_map_for_edge(
         .where(
             PaperMapEdgeModel.id == edge_id,
             PaperMapModel.workspace_id == principal.active_workspace_id,
+            PaperMapModel.requested_by_user_id == principal.user_id,
         )
     ).one_or_none()
     if row is None:
@@ -271,6 +275,7 @@ def _current_map_for_edge(
         session,
         paper_map.paper_id,
         workspace_id=principal.active_workspace_id,
+        user_id=principal.user_id,
     )
     if current is None or current.id != paper_map.id:
         raise HTTPException(status_code=409, detail="This edge belongs to an older map.")
@@ -321,15 +326,19 @@ def get_visual_map(paper_id: str, request: Request) -> PaperMapEnvelopeResponse:
             session,
             paper_id,
             workspace_id=principal.active_workspace_id,
+            user_id=principal.user_id,
         )
         paper_map = (
-            session.scalar(_map_query(current.id, principal.active_workspace_id))
+            session.scalar(
+                _map_query(current.id, principal.active_workspace_id, principal.user_id)
+            )
             if current is not None
             else None
         )
         llm_credential = request_llm_task_credential(
             request,
             user_id=principal.user_id,
+            feature="paper_map",
             required=False,
         )
         return PaperMapEnvelopeResponse(
@@ -352,7 +361,11 @@ def generate_visual_map(paper_id: str, request: Request) -> PaperMapTaskResponse
         if workspace_paper is None:
             raise HTTPException(status_code=404, detail="Paper not found.")
         settings = request.app.state.settings
-        llm_credential = request_llm_task_credential(request, user_id=principal.user_id)
+        llm_credential = request_llm_task_credential(
+            request,
+            user_id=principal.user_id,
+            feature="paper_map",
+        )
         assert llm_credential is not None
         paper_map, task = schedule_paper_map(
             session,
@@ -390,6 +403,7 @@ def generate_question_answer(
             .where(
                 PaperMapQuestionModel.id == question_id,
                 PaperMapModel.workspace_id == principal.active_workspace_id,
+                PaperMapModel.requested_by_user_id == principal.user_id,
             )
         ).one_or_none()
         if row is None:
@@ -401,6 +415,7 @@ def generate_question_answer(
             session,
             paper_map.paper_id,
             workspace_id=principal.active_workspace_id,
+            user_id=principal.user_id,
         )
         if current is None or current.id != paper_map.id:
             raise HTTPException(
@@ -413,7 +428,11 @@ def generate_question_answer(
         }:
             raise HTTPException(status_code=409, detail="This answer is already in progress.")
         settings = request.app.state.settings
-        llm_credential = request_llm_task_credential(request, user_id=principal.user_id)
+        llm_credential = request_llm_task_credential(
+            request,
+            user_id=principal.user_id,
+            feature="paper_map",
+        )
         assert llm_credential is not None
         task = schedule_question_answer(
             session,
@@ -447,7 +466,11 @@ def create_node_followup(
     with request.app.state.session_factory() as session:
         anchor, paper_map = _current_map_for_node(session, node_id, principal)
         settings = request.app.state.settings
-        llm_credential = request_llm_task_credential(request, user_id=principal.user_id)
+        llm_credential = request_llm_task_credential(
+            request,
+            user_id=principal.user_id,
+            feature="paper_map",
+        )
         assert llm_credential is not None
         try:
             question, _node, task = create_followup_question(
@@ -549,6 +572,7 @@ def create_map_edge(
             select(PaperMapModel).where(
                 PaperMapModel.id == map_id,
                 PaperMapModel.workspace_id == principal.active_workspace_id,
+                PaperMapModel.requested_by_user_id == principal.user_id,
             )
         )
         if paper_map is None:
@@ -559,6 +583,7 @@ def create_map_edge(
             session,
             paper_map.paper_id,
             workspace_id=principal.active_workspace_id,
+            user_id=principal.user_id,
         )
         if current is None or current.id != paper_map.id:
             raise HTTPException(status_code=409, detail="This is an older paper map.")

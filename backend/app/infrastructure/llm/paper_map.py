@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import json
 import time
-import urllib.error
-import urllib.request
-import uuid
 from dataclasses import dataclass, field
 from email.message import Message
 from typing import Any
 
+from app.domain.llm_providers import API_FORMAT_OPENAI_COMPATIBLE, normalize_api_format
 from app.domain.paper_map import (
     PAPER_MAP_ANSWER_STATUSES,
     PAPER_MAP_CONCEPT_TYPES,
@@ -26,9 +24,16 @@ from app.domain.paper_map import (
     paper_map_context_payload,
 )
 from app.domain.tasks import redact_task_error_message
+from app.infrastructure.llm.chat_client import (
+    ChatTransportError,
+    call_structured_chat,
+    decode_structured_json,
+    resolve_chat_endpoint,
+)
 from app.infrastructure.llm.provider_http import (
+    ProviderHTTPDiagnostic,
+    classify_provider_http_error,
     provider_http_error_message,
-    read_provider_http_error,
     sanitize_provider_identifier,
 )
 
@@ -65,26 +70,17 @@ def _retry_after(headers: Message | None) -> int | None:
         return None
 
 
-def _http_error(error: urllib.error.HTTPError, request_id: str) -> PaperMapProviderError:
-    diagnostic = read_provider_http_error(error, request_id)
-    if diagnostic.is_content_safety_rejection:
-        error_type, retryable = "CONTENT_REJECTED", False
-    elif error.code in {401, 403}:
-        error_type, retryable = "AUTHENTICATION", False
-    elif error.code == 429:
-        error_type, retryable = "RATE_LIMIT", True
-    elif error.code >= 500:
-        error_type, retryable = "PROVIDER_5XX", True
-    elif error.code in {400, 404, 422}:
-        error_type, retryable = "REQUEST_REJECTED", False
-    else:
-        error_type, retryable = "PROVIDER_HTTP", False
+def _http_error(
+    diagnostic: ProviderHTTPDiagnostic,
+    headers: Message | None,
+) -> PaperMapProviderError:
+    error_type, retryable = classify_provider_http_error(diagnostic)
     return PaperMapProviderError(
         provider_http_error_message("Paper map", diagnostic),
         error_type=error_type,
         error_code=diagnostic.error_code,
         retryable=retryable,
-        retry_after_seconds=_retry_after(error.headers),
+        retry_after_seconds=_retry_after(headers) if retryable else None,
         provider_request_id=diagnostic.request_id,
     )
 
@@ -428,10 +424,17 @@ class GLMChatPaperMapGenerator:
     api_base: str = ""
     timeout_seconds: int = 120
     provider: str = "glm"
+    api_format: str = API_FORMAT_OPENAI_COMPATIBLE
+    thinking_effort: str | None = None
 
     def _endpoint(self) -> str:
-        base = self.api_base.strip().rstrip("/") or "https://open.bigmodel.cn/api/paas/v4"
-        return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        resolved_format = normalize_api_format(self.api_format, provider=self.provider)
+        return resolve_chat_endpoint(
+            api_base=self.api_base,
+            api_format=resolved_format,
+            provider=self.provider,
+            model=self.model,
+        )
 
     def _call(
         self,
@@ -443,82 +446,70 @@ class GLMChatPaperMapGenerator:
     ) -> tuple[object, dict[str, Any], int, str]:
         started = time.monotonic()
         total_usage: dict[str, int] = {}
-        # Keep GLM's existing bounded recovery. Personal DeepSeek JSON work is explicitly
-        # non-thinking and never inherits the GLM high-effort first call or an extra attempt.
-        thinking_modes = (False,) if self.provider == "deepseek" else (True, False)
-        for thinking_enabled in thinking_modes:
-            request_id = str(uuid.uuid4())
-            payload = {
-                "model": self.model,
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": f"{system_prompt}\nJSON schema:\n{json.dumps(schema)}",
-                    },
-                    {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-                ],
-                "response_format": {"type": "json_object"},
-                "thinking": {"type": "enabled" if thinking_enabled else "disabled"},
-                "max_tokens": max_tokens,
-                "stream": False,
-            }
-            if thinking_enabled:
-                payload["reasoning_effort"] = "high"
-            request = urllib.request.Request(
-                self._endpoint(),
-                data=json.dumps(payload).encode(),
-                headers={
-                    "Authorization": f"Bearer {self.api_key}",
-                    "Content-Type": "application/json",
-                    "X-Client-Request-Id": request_id,
-                },
-                method="POST",
+        # Respect an explicit per-provider thinking_effort setting; otherwise keep GLM's
+        # bounded recovery while DeepSeek and other providers use a single JSON request.
+        if self.thinking_effort is not None:
+            thinking_modes: tuple[bool | None, ...] = (None,)
+        else:
+            thinking_modes = (
+                (True, False)
+                if self.provider == "glm" and self.api_format == API_FORMAT_OPENAI_COMPATIBLE
+                else (False,)
             )
+        for thinking_enabled in thinking_modes:
             try:
-                with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
-                    response_payload = json.load(response)
-                    provider_id = sanitize_provider_identifier(
-                        response.headers.get("x-request-id"),
-                        limit=255,
-                    )
-            except urllib.error.HTTPError as error:
-                raise _http_error(error, request_id) from error
-            except (urllib.error.URLError, TimeoutError) as error:
-                raise PaperMapProviderError(
-                    f"Paper map provider network request failed: {type(error).__name__}",
-                    error_type="TIMEOUT" if isinstance(error, TimeoutError) else "NETWORK",
-                    error_code=type(error).__name__,
-                    retryable=True,
-                ) from error
-            except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                response = call_structured_chat(
+                    api_key=self.api_key,
+                    model=self.model,
+                    api_base=self.api_base,
+                    provider=self.provider,
+                    api_format=self.api_format,
+                    system_content=f"{system_prompt}\nJSON schema:\n{json.dumps(schema)}",
+                    user_content=json.dumps(user_payload, ensure_ascii=False),
+                    timeout_seconds=self.timeout_seconds,
+                    max_tokens=max_tokens,
+                    json_mode=True,
+                    thinking_enabled=thinking_enabled,
+                    reasoning_effort="high" if thinking_enabled else None,
+                    thinking_effort=self.thinking_effort,
+                )
+            except ChatTransportError as error:
+                if error.kind == "http" and error.diagnostic is not None:
+                    headers = error.http_error.headers if error.http_error is not None else None
+                    raise _http_error(error.diagnostic, headers) from error
+                if error.kind in {"timeout", "network"}:
+                    raise PaperMapProviderError(
+                        "Paper map provider network request failed: "
+                        f"{error.error_code or 'NetworkError'}",
+                        error_type="TIMEOUT" if error.kind == "timeout" else "NETWORK",
+                        error_code=error.error_code or "NetworkError",
+                        retryable=True,
+                    ) from error
                 raise PaperMapProviderError(
                     "Paper map provider returned invalid JSON.",
                     error_type="INVALID_RESPONSE",
                     error_code="invalid_json",
                     retryable=True,
                 ) from error
-            usage = response_payload.get("usage", {})
-            if isinstance(usage, dict):
-                for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-                    value = usage.get(key)
-                    if isinstance(value, int):
-                        total_usage[key] = total_usage.get(key, 0) + value
-            try:
-                content = response_payload["choices"][0]["message"]["content"]
-            except (KeyError, IndexError, TypeError):
-                content = None
-            structured = _decode_structured_content(content)
+            if isinstance(response.input_tokens, int):
+                total_usage["prompt_tokens"] = (
+                    total_usage.get("prompt_tokens", 0) + response.input_tokens
+                )
+            if isinstance(response.output_tokens, int):
+                total_usage["completion_tokens"] = (
+                    total_usage.get("completion_tokens", 0) + response.output_tokens
+                )
+            if isinstance(response.total_tokens, int):
+                total_usage["total_tokens"] = (
+                    total_usage.get("total_tokens", 0) + response.total_tokens
+                )
+            structured = decode_structured_json(response.text)
             if structured is not None:
                 return (
                     structured,
                     total_usage,
                     round((time.monotonic() - started) * 1000),
-                    provider_id
-                    or sanitize_provider_identifier(
-                        response_payload.get("id"),
-                        limit=255,
-                    )
-                    or request_id,
+                    response.provider_request_id,
                 )
         raise PaperMapProviderError(
             "Paper map provider returned no structured output after bounded recovery.",
@@ -620,11 +611,32 @@ class FakePaperMapGenerator:
 
 
 def build_paper_map_generator(
-    *, api_key: str, model: str, api_base: str, provider: str, timeout_seconds: int
+    *,
+    api_key: str,
+    model: str,
+    api_base: str,
+    provider: str,
+    timeout_seconds: int,
+    api_format: str | None = None,
+    thinking_effort: str | None = None,
 ) -> PaperMapGenerator:
     normalized = provider.strip().lower()
-    if normalized not in {"glm", "deepseek"}:
-        raise ValueError("Unsupported paper-map provider.")
-    if normalized == "deepseek" and not api_base.strip():
-        raise ValueError("DeepSeek requires an explicit API base.")
-    return GLMChatPaperMapGenerator(api_key, model, api_base, timeout_seconds, normalized)
+    try:
+        resolved_format = normalize_api_format(
+            api_format,
+            provider=normalized,
+            strict_provider=(api_format is None),
+        )
+    except ValueError as error:
+        raise ValueError("Unsupported paper-map provider.") from error
+    if normalized != "glm" and not api_base.strip():
+        raise ValueError(f"{normalized} requires an explicit API base.")
+    return GLMChatPaperMapGenerator(
+        api_key,
+        model,
+        api_base,
+        timeout_seconds,
+        normalized,
+        resolved_format,
+        thinking_effort,
+    )

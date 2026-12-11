@@ -8,10 +8,12 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.dependencies import resolve_request_principal
 from app.application.invitations import (
+    CopiedInvitation,
     CreatedInvitation,
     InvitationActor,
     InvitationDeniedError,
     InvitationModeError,
+    InvitationNotCopyableError,
     InvitationNotFoundError,
     InvitationNotRevocableError,
     InvitationService,
@@ -49,11 +51,18 @@ class InvitationResponse(BaseModel):
     redeemed_by_username: str | None
     redeemed_by_display_name: str | None
     revoked_at: datetime | None
+    can_copy: bool = False
 
 
 class InvitationCreateResponse(InvitationResponse):
-    # This one-time secret must remain serializable in the create response while staying out of
+    # This secret must remain serializable in the create response while staying out of
     # model/log representations.
+    registration_url: str = Field(repr=False)
+
+
+class InvitationCopyResponse(BaseModel):
+    id: str
+    masked_hint: str
     registration_url: str = Field(repr=False)
 
 
@@ -91,6 +100,7 @@ def _response(invitation: InvitationSummary) -> InvitationResponse:
         redeemed_by_username=invitation.redeemed_by_username,
         redeemed_by_display_name=invitation.redeemed_by_display_name,
         revoked_at=invitation.revoked_at,
+        can_copy=invitation.can_copy,
     )
 
 
@@ -99,6 +109,14 @@ def _created_response(created: CreatedInvitation) -> InvitationCreateResponse:
     return InvitationCreateResponse(
         **invitation.model_dump(),
         registration_url=created.registration_url,
+    )
+
+
+def _copied_response(copied: CopiedInvitation) -> InvitationCopyResponse:
+    return InvitationCopyResponse(
+        id=copied.id,
+        masked_hint=copied.masked_hint,
+        registration_url=copied.registration_url,
     )
 
 
@@ -122,6 +140,11 @@ def _raise_invitation_error(error: Exception) -> Never:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Only an active invitation can be revoked.",
+        ) from error
+    if isinstance(error, InvitationNotCopyableError):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Only an active invitation with a stored registration link can be copied.",
         ) from error
     if isinstance(error, InvitationStateError):
         raise HTTPException(
@@ -205,6 +228,29 @@ def invitation_status(
         _raise_invitation_error(error)
     response.headers["Cache-Control"] = "no-store"
     return _response(invitation)
+
+
+@router.post("/{invitation_id}/copy", response_model=InvitationCopyResponse)
+def copy_invitation(
+    invitation_id: str,
+    request: Request,
+    response: Response,
+) -> InvitationCopyResponse:
+    try:
+        copied = _service(request).copy(
+            actor=_actor(request),
+            invitation_id=invitation_id,
+        )
+    except (
+        InvitationDeniedError,
+        InvitationModeError,
+        InvitationNotCopyableError,
+        InvitationNotFoundError,
+        InvitationStateError,
+    ) as error:
+        _raise_invitation_error(error)
+    response.headers["Cache-Control"] = "no-store"
+    return _copied_response(copied)
 
 
 @router.post("/{invitation_id}/revoke", response_model=InvitationResponse)

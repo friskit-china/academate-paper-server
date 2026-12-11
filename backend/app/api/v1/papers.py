@@ -1,13 +1,18 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
+import math
+import os
 import re
+import shutil
 import tempfile
 import zipfile
+from contextlib import suppress
 from datetime import datetime
 from pathlib import PurePosixPath
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
@@ -22,10 +27,12 @@ from app.application.libraries import (
     LibraryError,
     ensure_default_library,
     import_into_library,
+    is_multi_user_installation,
     library_access_predicate,
     library_item_access_predicate,
     require_library,
     resolve_arxiv_import_version,
+    resolve_user_import_library,
 )
 from app.application.paper_maps import (
     ANSWER_MAP_QUESTION,
@@ -65,7 +72,7 @@ from app.application.translations import (
 )
 from app.domain.arxiv import InvalidArxivIdentifier, normalize_arxiv_identifier
 from app.domain.auth import Permission, RequestPrincipal
-from app.domain.enums import ProcessingHealth, TaskStatus, TranslationStatus
+from app.domain.enums import ProcessingHealth, ReadingStatus, TaskStatus, TranslationStatus
 from app.domain.os_adapters import toolchain_cache_identity
 from app.domain.tasks import (
     TaskScope,
@@ -87,12 +94,18 @@ from app.infrastructure.db.models import (
     PaperSourceModel,
     ProcessingTaskModel,
     TranslationModel,
+    UserPaperPreferenceModel,
     now_utc,
 )
 from app.infrastructure.latex import (
     ARXIV_PDF_ASSET_PATH,
     KATEX_NORMALIZER_VERSION,
+    PDF_PREVIEW_DPI,
+    PDFDocumentError,
+    inspect_pdf_document,
     normalize_katex_latex,
+    render_pdf_preview_png,
+    table_svg_dimensions,
 )
 from app.infrastructure.llm import (
     DEFAULT_TRANSLATION_SYSTEM_PROMPT,
@@ -136,6 +149,9 @@ _EXPANDED_SOURCE_DOWNLOAD_MAX_FILES = 2_000
 _EXPANDED_SOURCE_DOWNLOAD_MAX_BYTES = 250_000_000
 _AUTOMATIC_INLINE_REPAIR_QUEUE_LIMIT = 256
 _SOURCE_SVG_CONTENT_SECURITY_POLICY = "default-src 'none'; style-src 'unsafe-inline'; sandbox"
+_RENDERED_SVG_CONTENT_SECURITY_POLICY = (
+    "default-src 'none'; style-src 'unsafe-inline'; font-src data:; sandbox"
+)
 
 
 def _has_owned_source_storage_key(
@@ -654,6 +670,8 @@ def _task_visible_to_principal(
     if task.workspace_id != principal.active_workspace_id:
         return False
     if task.visibility == TaskVisibility.WORKSPACE_DERIVED:
+        if task.task_type in {PLAN_PAPER_MAP, ANSWER_MAP_QUESTION}:
+            return task.requested_by_user_id == principal.user_id
         return True
     return (
         task.visibility == TaskVisibility.USER_PRIVATE
@@ -667,6 +685,10 @@ def _task_visibility_predicate(principal: RequestPrincipal):
         and_(
             ProcessingTaskModel.visibility == TaskVisibility.WORKSPACE_DERIVED,
             ProcessingTaskModel.workspace_id == principal.active_workspace_id,
+            or_(
+                ProcessingTaskModel.task_type.not_in((PLAN_PAPER_MAP, ANSWER_MAP_QUESTION)),
+                ProcessingTaskModel.requested_by_user_id == principal.user_id,
+            ),
         ),
         and_(
             ProcessingTaskModel.visibility == TaskVisibility.USER_PRIVATE,
@@ -718,12 +740,50 @@ def _formula_render_scope(
     )
 
 
+def _load_user_paper_preference(
+    session,
+    principal: RequestPrincipal,
+    paper_id: str,
+) -> tuple[bool, UserPaperPreferenceModel | None]:
+    if not is_multi_user_installation(session):
+        return False, None
+    return (
+        True,
+        session.get(
+            UserPaperPreferenceModel,
+            (principal.active_workspace_id, principal.user_id, paper_id),
+        ),
+    )
+
+
+def _get_or_create_user_paper_preference(
+    session,
+    principal: RequestPrincipal,
+    paper_id: str,
+) -> UserPaperPreferenceModel:
+    preference = session.get(
+        UserPaperPreferenceModel,
+        (principal.active_workspace_id, principal.user_id, paper_id),
+    )
+    if preference is None:
+        preference = UserPaperPreferenceModel(
+            workspace_id=principal.active_workspace_id,
+            user_id=principal.user_id,
+            paper_id=paper_id,
+        )
+        session.add(preference)
+        session.flush()
+    return preference
+
+
 def _paper_response(
     paper: PaperModel,
     library_item: LibraryItemModel,
     principal: RequestPrincipal,
     *,
     abstract_render_payload: dict[str, object] | None = None,
+    user_preference: UserPaperPreferenceModel | None = None,
+    use_user_preference: bool = False,
 ) -> PaperResponse:
     ordered_tasks = (
         sorted(
@@ -751,6 +811,20 @@ def _paper_response(
             visible_tasks.append(task)
     visible_tasks.extend(latest_pipeline_tasks.values())
     visible_tasks.sort(key=lambda task: (task.priority, task.created_at))
+    if use_user_preference:
+        reading_status = (
+            user_preference.reading_status
+            if user_preference is not None
+            else ReadingStatus.UNREAD
+        )
+        is_favorite = user_preference.is_favorite if user_preference is not None else False
+        pinned_at = user_preference.pinned_at if user_preference is not None else None
+        last_opened_at = user_preference.last_read_at if user_preference is not None else None
+    else:
+        reading_status = library_item.reading_status
+        is_favorite = library_item.is_favorite
+        pinned_at = library_item.pinned_at
+        last_opened_at = library_item.last_read_at
     return PaperResponse(
         id=paper.id,
         arxiv_id=paper.arxiv_id,
@@ -763,10 +837,10 @@ def _paper_response(
         submitted_at=paper.submitted_at,
         processing_stage=paper.processing_stage,
         processing_health=paper.processing_health,
-        reading_status=library_item.reading_status,
-        is_favorite=library_item.is_favorite,
-        pinned_at=library_item.pinned_at,
-        last_opened_at=library_item.last_read_at,
+        reading_status=reading_status,
+        is_favorite=is_favorite,
+        pinned_at=pinned_at,
+        last_opened_at=last_opened_at,
         created_at=paper.created_at,
         updated_at=paper.updated_at,
         authors=[AuthorResponse(position=item.position, name=item.name) for item in paper.authors],
@@ -874,13 +948,13 @@ def import_paper(
             identifier = normalize_arxiv_identifier(payload.source)
             if not identifier.version:
                 with request.app.state.session_factory() as session:
-                    library = ensure_default_library(session, principal)
+                    library = resolve_user_import_library(session, principal)
                     require_library(session, principal, library.id, "import")
                 resolved_version = resolve_arxiv_import_version(
                     identifier, request.app.state.arxiv_versions
                 )
         with request.app.state.session_factory() as session:
-            library = ensure_default_library(session, principal)
+            library = resolve_user_import_library(session, principal)
             item, created = import_into_library(
                 session, principal, library.id, payload.source, resolved_version=resolved_version
             )
@@ -901,10 +975,15 @@ def import_paper(
         )
         if loaded is None:
             raise HTTPException(status_code=500, detail="Paper could not be reloaded.")
+        use_user_preference, user_preference = _load_user_paper_preference(
+            session, principal, paper_id
+        )
         result = _paper_response(
             loaded.paper,
             loaded.library_item,
             principal,
+            user_preference=user_preference,
+            use_user_preference=use_user_preference,
         )
     response.status_code = status.HTTP_201_CREATED if created else status.HTTP_200_OK
     return ImportPaperResponse(created=created, paper=result)
@@ -919,6 +998,7 @@ def list_papers(
     principal = require_request_permission(request, Permission.LIBRARY_READ)
     with request.app.state.session_factory() as session:
         ensure_default_library(session, principal)
+        multi_user = is_multi_user_installation(session)
         relationship_options = [
             selectinload(LibraryItemModel.paper).selectinload(PaperModel.authors),
             selectinload(LibraryItemModel.paper).selectinload(PaperModel.sources),
@@ -934,28 +1014,72 @@ def list_papers(
                     ),
                 ]
             )
-        statement = (
-            select(LibraryItemModel)
-            .join(PaperModel, PaperModel.id == LibraryItemModel.paper_id)
-            .options(*relationship_options)
-            .where(library_item_access_predicate(principal))
-            .order_by(
-                LibraryItemModel.pinned_at.is_(None),
-                LibraryItemModel.pinned_at.desc(),
-                LibraryItemModel.last_read_at.is_(None),
-                LibraryItemModel.last_read_at.desc(),
-                LibraryItemModel.created_at.desc(),
+        if multi_user:
+            statement = (
+                select(LibraryItemModel, UserPaperPreferenceModel)
+                .join(PaperModel, PaperModel.id == LibraryItemModel.paper_id)
+                .outerjoin(
+                    UserPaperPreferenceModel,
+                    and_(
+                        UserPaperPreferenceModel.workspace_id == LibraryItemModel.workspace_id,
+                        UserPaperPreferenceModel.user_id == principal.user_id,
+                        UserPaperPreferenceModel.paper_id == LibraryItemModel.paper_id,
+                    ),
+                )
+                .options(*relationship_options)
+                .where(library_item_access_predicate(principal))
+                .order_by(
+                    UserPaperPreferenceModel.pinned_at.is_(None),
+                    UserPaperPreferenceModel.pinned_at.desc(),
+                    UserPaperPreferenceModel.last_read_at.is_(None),
+                    UserPaperPreferenceModel.last_read_at.desc(),
+                    func.coalesce(
+                        UserPaperPreferenceModel.created_at,
+                        LibraryItemModel.created_at,
+                    ).desc(),
+                )
             )
-        )
-        if favorite_only:
-            statement = statement.where(LibraryItemModel.is_favorite.is_(True))
-        if q and q.strip():
-            term = f"%{q.strip()}%"
-            statement = statement.where(
-                or_(PaperModel.title.ilike(term), PaperModel.arxiv_id.ilike(term))
+            if favorite_only:
+                statement = statement.where(UserPaperPreferenceModel.is_favorite.is_(True))
+            if q and q.strip():
+                term = f"%{q.strip()}%"
+                statement = statement.where(
+                    or_(PaperModel.title.ilike(term), PaperModel.arxiv_id.ilike(term))
+                )
+            rows = session.execute(statement).all()
+            result = [
+                _paper_response(
+                    item.paper,
+                    item,
+                    principal,
+                    user_preference=preference,
+                    use_user_preference=True,
+                )
+                for item, preference in rows
+            ]
+        else:
+            statement = (
+                select(LibraryItemModel)
+                .join(PaperModel, PaperModel.id == LibraryItemModel.paper_id)
+                .options(*relationship_options)
+                .where(library_item_access_predicate(principal))
+                .order_by(
+                    LibraryItemModel.pinned_at.is_(None),
+                    LibraryItemModel.pinned_at.desc(),
+                    LibraryItemModel.last_read_at.is_(None),
+                    LibraryItemModel.last_read_at.desc(),
+                    LibraryItemModel.created_at.desc(),
+                )
             )
-        library_items = session.scalars(statement).all()
-        result = [_paper_response(item.paper, item, principal) for item in library_items]
+            if favorite_only:
+                statement = statement.where(LibraryItemModel.is_favorite.is_(True))
+            if q and q.strip():
+                term = f"%{q.strip()}%"
+                statement = statement.where(
+                    or_(PaperModel.title.ilike(term), PaperModel.arxiv_id.ilike(term))
+                )
+            library_items = session.scalars(statement).all()
+            result = [_paper_response(item.paper, item, principal) for item in library_items]
         session.commit()
         return result
 
@@ -976,14 +1100,25 @@ def update_paper_preferences(
             paper_id,
             permission=Permission.LIBRARY_WRITE,
         )
-        library_item = workspace_paper.library_item
-        if payload.is_favorite is not None:
-            library_item.is_favorite = payload.is_favorite
-        if payload.is_pinned is not None:
-            if payload.is_pinned and library_item.pinned_at is None:
-                library_item.pinned_at = now_utc()
-            elif not payload.is_pinned:
-                library_item.pinned_at = None
+        if is_multi_user_installation(session):
+            preference = _get_or_create_user_paper_preference(session, principal, paper_id)
+            if payload.is_favorite is not None:
+                preference.is_favorite = payload.is_favorite
+            if payload.is_pinned is not None:
+                if payload.is_pinned and preference.pinned_at is None:
+                    preference.pinned_at = now_utc()
+                elif not payload.is_pinned:
+                    preference.pinned_at = None
+            preference.updated_at = now_utc()
+        else:
+            library_item = workspace_paper.library_item
+            if payload.is_favorite is not None:
+                library_item.is_favorite = payload.is_favorite
+            if payload.is_pinned is not None:
+                if payload.is_pinned and library_item.pinned_at is None:
+                    library_item.pinned_at = now_utc()
+                elif not payload.is_pinned:
+                    library_item.pinned_at = None
         session.commit()
         loaded = _load_paper(
             session,
@@ -993,10 +1128,15 @@ def update_paper_preferences(
         )
         if loaded is None:
             raise HTTPException(status_code=404, detail="Paper not found.")
+        use_user_preference, user_preference = _load_user_paper_preference(
+            session, principal, paper_id
+        )
         return _paper_response(
             loaded.paper,
             loaded.library_item,
             principal,
+            user_preference=user_preference,
+            use_user_preference=use_user_preference,
         )
 
 
@@ -1010,7 +1150,12 @@ def mark_paper_opened(paper_id: str, request: Request) -> PaperResponse:
             paper_id,
             permission=Permission.LIBRARY_WRITE,
         )
-        workspace_paper.library_item.last_read_at = now_utc()
+        if is_multi_user_installation(session):
+            preference = _get_or_create_user_paper_preference(session, principal, paper_id)
+            preference.last_read_at = now_utc()
+            preference.updated_at = now_utc()
+        else:
+            workspace_paper.library_item.last_read_at = now_utc()
         session.commit()
         loaded = _load_paper(
             session,
@@ -1020,10 +1165,15 @@ def mark_paper_opened(paper_id: str, request: Request) -> PaperResponse:
         )
         if loaded is None:
             raise HTTPException(status_code=404, detail="Paper not found.")
+        use_user_preference, user_preference = _load_user_paper_preference(
+            session, principal, paper_id
+        )
         return _paper_response(
             loaded.paper,
             loaded.library_item,
             principal,
+            user_preference=user_preference,
+            use_user_preference=use_user_preference,
         )
 
 
@@ -1231,6 +1381,221 @@ def get_paper_outline(paper_id: str, request: Request) -> list[OutlineItemRespon
         ]
 
 
+def _positive_pdf_dimension(value: object) -> float | None:
+    if (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value > 0
+    ):
+        return float(value)
+    return None
+
+
+def _resolve_pdf_figure_dimensions(
+    *,
+    paper_id: str,
+    asset_path: str,
+    byte_size: object,
+    storage: Any,
+    pdfinfo_command: str | None,
+) -> dict[str, int | float] | None:
+    pure_path = PurePosixPath(asset_path)
+    if pure_path.is_absolute() or ".." in pure_path.parts or not pure_path.parts:
+        return None
+    normalized_path = pure_path.as_posix()
+    storage_key = f"papers/{paper_id}/source/expanded/{normalized_path}"
+    cache_identity = f"{storage_key}:{byte_size if isinstance(byte_size, int) else ''}"
+    digest = hashlib.sha256(cache_identity.encode("utf-8")).hexdigest()[:32]
+    cache_key = f"papers/{paper_id}/derived/pdf-metadata/{digest}.json"
+    if storage.exists(cache_key):
+        with suppress(OSError, ValueError, TypeError):
+            with storage.get(cache_key) as cached_stream:
+                cached = json.load(cached_stream)
+            if isinstance(cached, dict):
+                width = _positive_pdf_dimension(cached.get("page_width_points"))
+                height = _positive_pdf_dimension(cached.get("page_height_points"))
+                pages = cached.get("page_count")
+                if (
+                    width is not None
+                    and height is not None
+                    and isinstance(pages, int)
+                    and not isinstance(pages, bool)
+                    and pages > 0
+                ):
+                    return {
+                        "page_count": pages,
+                        "page_width_points": width,
+                        "page_height_points": height,
+                    }
+    if pdfinfo_command is None or not storage.exists(storage_key):
+        return None
+    try:
+        with storage.get(storage_key) as pdf_stream:
+            metadata = inspect_pdf_document(pdf_stream, pdfinfo_command=pdfinfo_command)
+    except (PDFDocumentError, OSError):
+        return None
+    width = _positive_pdf_dimension(metadata.page_width_points)
+    height = _positive_pdf_dimension(metadata.page_height_points)
+    if width is None or height is None:
+        return None
+    dimensions: dict[str, int | float] = {
+        "page_count": metadata.page_count,
+        "page_width_points": width,
+        "page_height_points": height,
+    }
+    with suppress(OSError):
+        storage.put(cache_key, io.BytesIO(json.dumps(dimensions).encode("utf-8")))
+    return dimensions
+
+
+def _enrich_figure_pdf_dimensions(
+    *,
+    paper_id: str,
+    blocks: list[ContentBlockModel],
+    payloads: dict[str, dict[str, Any]],
+    storage: Any,
+) -> dict[str, dict[str, Any]]:
+    resolved_cache: dict[str, dict[str, int | float] | None] = {}
+    pdfinfo_command: str | None = None
+    pdfinfo_checked = False
+    enriched = payloads
+
+    for block in blocks:
+        if block.block_type != "FIGURE":
+            continue
+        payload = enriched.get(block.id)
+        if not isinstance(payload, dict):
+            continue
+        assets = payload.get("assets")
+        if not isinstance(assets, list) or not assets:
+            continue
+        needs_update = any(
+            isinstance(asset, dict)
+            and asset.get("mime_type") == "application/pdf"
+            and isinstance(asset.get("path"), str)
+            and (
+                _positive_pdf_dimension(asset.get("page_width_points")) is None
+                or _positive_pdf_dimension(asset.get("page_height_points")) is None
+            )
+            for asset in assets
+        )
+        if not needs_update:
+            continue
+
+        updated_assets: list[Any] = []
+        changed = False
+        for asset in assets:
+            if (
+                not isinstance(asset, dict)
+                or asset.get("mime_type") != "application/pdf"
+                or not isinstance(asset.get("path"), str)
+                or (
+                    _positive_pdf_dimension(asset.get("page_width_points")) is not None
+                    and _positive_pdf_dimension(asset.get("page_height_points")) is not None
+                )
+            ):
+                updated_assets.append(asset)
+                continue
+            asset_path = asset["path"]
+            if asset_path not in resolved_cache:
+                if not pdfinfo_checked:
+                    pdfinfo_command = shutil.which("pdfinfo")
+                    pdfinfo_checked = True
+                resolved_cache[asset_path] = _resolve_pdf_figure_dimensions(
+                    paper_id=paper_id,
+                    asset_path=asset_path,
+                    byte_size=asset.get("byte_size"),
+                    storage=storage,
+                    pdfinfo_command=pdfinfo_command,
+                )
+            dimensions = resolved_cache[asset_path]
+            if dimensions is not None:
+                updated_assets.append({**asset, **dimensions})
+                changed = True
+            else:
+                updated_assets.append(asset)
+        if changed:
+            if enriched is payloads:
+                enriched = dict(payloads)
+            enriched[block.id] = {**payload, "assets": updated_assets}
+    return enriched
+
+
+def _enrich_rendered_svg_dimensions(
+    *,
+    paper_id: str,
+    workspace_id: str,
+    blocks: list[ContentBlockModel],
+    payloads: dict[str, dict[str, Any]],
+    storage: Any,
+) -> dict[str, dict[str, Any]]:
+    enriched = payloads
+    render_targets = {
+        "TABLE": ("table_render", "tables"),
+        "ALGORITHM": ("latex_block_render", "latex-blocks"),
+        "LATEX_BLOCK": ("latex_block_render", "latex-blocks"),
+    }
+    for block in blocks:
+        target = render_targets.get(block.block_type)
+        if target is None:
+            continue
+        render_key, asset_directory = target
+        payload = enriched.get(block.id)
+        if not isinstance(payload, dict):
+            continue
+        render_state = payload.get(render_key)
+        if not isinstance(render_state, dict):
+            continue
+        asset = render_state.get("asset")
+        if (
+            not isinstance(asset, dict)
+            or asset.get("mime_type") != "image/svg+xml"
+            or not isinstance(asset.get("path"), str)
+            or (
+                _positive_pdf_dimension(asset.get("width_points")) is not None
+                and _positive_pdf_dimension(asset.get("height_points")) is not None
+            )
+        ):
+            continue
+        asset_name = asset["path"]
+        pure_name = PurePosixPath(asset_name)
+        if pure_name.is_absolute() or len(pure_name.parts) != 1 or pure_name.name != asset_name:
+            continue
+        storage_key = (
+            workspace_render_asset_key(
+                workspace_id=workspace_id,
+                paper_id=paper_id,
+                asset_directory=asset_directory,
+                asset_name=asset_name,
+            )
+            if asset.get("scope") == "workspace"
+            else f"papers/{paper_id}/derived/{asset_directory}/{asset_name}"
+        )
+        if not storage.exists(storage_key):
+            continue
+        dimensions: tuple[float, float] | None = None
+        with suppress(OSError), storage.get(storage_key) as stream:
+            dimensions = table_svg_dimensions(stream.read(2048))
+        if dimensions is None:
+            continue
+        width_points, height_points = dimensions
+        if enriched is payloads:
+            enriched = dict(payloads)
+        enriched[block.id] = {
+            **payload,
+            render_key: {
+                **render_state,
+                "asset": {
+                    **asset,
+                    "width_points": width_points,
+                    "height_points": height_points,
+                },
+            },
+        }
+    return enriched
+
+
 @router.get("/{paper_id}/blocks", response_model=ContentBlockPageResponse)
 def get_paper_blocks(
     paper_id: str,
@@ -1265,14 +1630,25 @@ def get_paper_blocks(
         )
         has_more = len(blocks) > limit
         page = blocks[:limit]
-        effective_payloads = {
-            block.id: effective_block_render(
-                session,
-                workspace_id=principal.active_workspace_id,
-                block=block,
-            ).payload
-            for block in page
-        }
+        effective_payloads = _enrich_rendered_svg_dimensions(
+            paper_id=paper_id,
+            workspace_id=principal.active_workspace_id,
+            blocks=page,
+            payloads=_enrich_figure_pdf_dimensions(
+                paper_id=paper_id,
+                blocks=page,
+                payloads={
+                    block.id: effective_block_render(
+                        session,
+                        workspace_id=principal.active_workspace_id,
+                        block=block,
+                    ).payload
+                    for block in page
+                },
+                storage=request.app.state.storage,
+            ),
+            storage=request.app.state.storage,
+        )
         return ContentBlockPageResponse(
             items=[
                 ContentBlockResponse(
@@ -1433,6 +1809,7 @@ def get_paper_progress(paper_id: str, request: Request) -> TranslationProgressRe
         llm_credential = request_llm_task_credential(
             request,
             user_id=principal.user_id,
+            feature="translation",
             required=False,
         )
         blocks = list(
@@ -1556,6 +1933,7 @@ def retry_block_translation(
         llm_credential = request_llm_task_credential(
             request,
             user_id=principal.user_id,
+            feature="translation",
             allow_unconfigured_environment=True,
         )
         assert llm_credential is not None
@@ -1590,7 +1968,11 @@ def retranslate_block(
             paper_id=paper_id,
             block_id=block_id,
         )
-        llm_credential = request_llm_task_credential(request, user_id=principal.user_id)
+        llm_credential = request_llm_task_credential(
+            request,
+            user_id=principal.user_id,
+            feature="translation",
+        )
         assert llm_credential is not None
         try:
             base_system_prompt = validate_translation_system_prompt(
@@ -1642,7 +2024,11 @@ def translate_remaining_paper(
             paper_id,
             permission=Permission.TASK_WRITE,
         )
-        llm_credential = request_llm_task_credential(request, user_id=principal.user_id)
+        llm_credential = request_llm_task_credential(
+            request,
+            user_id=principal.user_id,
+            feature="translation",
+        )
         assert llm_credential is not None
         try:
             base_system_prompt = validate_translation_system_prompt(
@@ -1702,7 +2088,11 @@ def retranslate_paper(
             paper_id,
             permission=Permission.TASK_WRITE,
         )
-        llm_credential = request_llm_task_credential(request, user_id=principal.user_id)
+        llm_credential = request_llm_task_credential(
+            request,
+            user_id=principal.user_id,
+            feature="translation",
+        )
         assert llm_credential is not None
         try:
             base_system_prompt = validate_translation_system_prompt(
@@ -2075,6 +2465,7 @@ def get_task_detail(paper_id: str, task_id: str, request: Request) -> TaskDetail
                 select(PaperMapModel).where(
                     PaperMapModel.id == str(payload.get("map_id", "")),
                     PaperMapModel.workspace_id == principal.active_workspace_id,
+                    PaperMapModel.requested_by_user_id == principal.user_id,
                 )
             )
             question = (
@@ -2180,7 +2571,12 @@ def get_task_detail(paper_id: str, task_id: str, request: Request) -> TaskDetail
 
 
 @router.api_route("/{paper_id}/assets/{asset_path:path}", methods=["GET", "HEAD"])
-def get_paper_asset(paper_id: str, asset_path: str, request: Request) -> Response:
+def get_paper_asset(
+    paper_id: str,
+    asset_path: str,
+    request: Request,
+    preview: Annotated[Literal["image"] | None, Query()] = None,
+) -> Response:
     """Serve validated manifest assets or the one explicit PDF-only source artifact."""
     pure_path = PurePosixPath(asset_path)
     if pure_path.is_absolute() or ".." in pure_path.parts or not pure_path.parts:
@@ -2246,11 +2642,52 @@ def get_paper_asset(paper_id: str, asset_path: str, request: Request) -> Respons
         "X-Content-Type-Options": "nosniff",
     }
     media_type = str(item["mime_type"])
-    if media_type.lower().partition(";")[0].strip() == "image/svg+xml":
-        headers["Content-Security-Policy"] = _SOURCE_SVG_CONTENT_SECURITY_POLICY
+    normalized_media_type = media_type.lower().partition(";")[0].strip()
     byte_size = item.get("byte_size")
     if not isinstance(byte_size, int) or byte_size < 0:
         raise HTTPException(status_code=409, detail="Paper asset size is invalid.")
+    if preview == "image" and normalized_media_type == "application/pdf":
+        storage = request.app.state.storage
+        cache_identity = f"{storage_key}:{item.get('sha256') or byte_size}"
+        digest = hashlib.sha256(cache_identity.encode("utf-8")).hexdigest()[:32]
+        preview_key = (
+            f"papers/{paper_id}/derived/pdf-previews/{digest}-p1-r{PDF_PREVIEW_DPI}.png"
+        )
+        if not storage.exists(preview_key):
+            pdftocairo_command = shutil.which("pdftocairo")
+            if pdftocairo_command is None:
+                raise HTTPException(
+                    status_code=503,
+                    detail="PDF image preview renderer is unavailable.",
+                )
+            try:
+                with storage.get(storage_key) as pdf_stream:
+                    png_bytes = render_pdf_preview_png(
+                        pdf_stream,
+                        pdftocairo_command=pdftocairo_command,
+                        dpi=PDF_PREVIEW_DPI,
+                    )
+            except (PDFDocumentError, OSError) as exc:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Could not render preview image for PDF asset.",
+                ) from exc
+            storage.put(preview_key, io.BytesIO(png_bytes))
+            preview_size = len(png_bytes)
+        else:
+            with storage.get(preview_key) as preview_stream:
+                preview_stream.seek(0, os.SEEK_END)
+                preview_size = preview_stream.tell()
+        return storage_byte_response(
+            request,
+            storage=storage,
+            storage_key=preview_key,
+            byte_size=preview_size,
+            media_type="image/png",
+            headers=headers,
+        )
+    if normalized_media_type == "image/svg+xml":
+        headers["Content-Security-Policy"] = _SOURCE_SVG_CONTENT_SECURITY_POLICY
     return storage_byte_response(
         request,
         storage=request.app.state.storage,
@@ -2590,7 +3027,7 @@ def get_block_render_asset(
     headers = {
         "Cache-Control": "private, max-age=31536000, immutable",
         "Content-Disposition": "inline",
-        "Content-Security-Policy": _SOURCE_SVG_CONTENT_SECURITY_POLICY,
+        "Content-Security-Policy": _RENDERED_SVG_CONTENT_SECURITY_POLICY,
         "X-Content-Type-Options": "nosniff",
     }
     byte_size = asset.get("byte_size")
@@ -2974,7 +3411,11 @@ def report_render_failure(
             idempotency_key = (
                 f"paper:{paper_id}:repair_render:{block.id}:{block.content_hash}:{payload.renderer}"
             )
-        llm_credential = request_llm_task_credential(request, user_id=principal.user_id)
+        llm_credential = request_llm_task_credential(
+            request,
+            user_id=principal.user_id,
+            feature="render_repair",
+        )
         assert llm_credential is not None
         repair_scope_factory = (
             TaskScope.user_private
@@ -3123,6 +3564,9 @@ def get_paper(paper_id: str, request: Request) -> PaperResponse:
         workspace_paper = _require_paper(session, request, paper_id)
         abstract = ensure_abstract_block(session, workspace_paper.paper)
         session.commit()
+        use_user_preference, user_preference = _load_user_paper_preference(
+            session, principal, paper_id
+        )
         return _paper_response(
             workspace_paper.paper,
             workspace_paper.library_item,
@@ -3136,6 +3580,8 @@ def get_paper(paper_id: str, request: Request) -> PaperResponse:
                 if abstract is not None
                 else None
             ),
+            user_preference=user_preference,
+            use_user_preference=use_user_preference,
         )
 
 
@@ -3176,11 +3622,16 @@ def retry_paper(paper_id: str, request: Request) -> RetryResponse:
         if retried:
             workspace_paper.paper.processing_health = ProcessingHealth.PARTIAL
             session.commit()
+        use_user_preference, user_preference = _load_user_paper_preference(
+            session, principal, paper_id
+        )
         return RetryResponse(
             retried_tasks=retried,
             paper=_paper_response(
                 workspace_paper.paper,
                 workspace_paper.library_item,
                 principal,
+                user_preference=user_preference,
+                use_user_preference=use_user_preference,
             ),
         )

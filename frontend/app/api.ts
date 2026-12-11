@@ -71,17 +71,113 @@ export type LlmCredentialWrite = {
   api_key: string;
   api_base: string;
   model: string;
+  display_name?: string;
+  api_format?: string;
+  thinking_effort?: string | null;
+  is_shared?: boolean;
+};
+
+export type LlmCredentialUpdate = {
+  provider: string;
+  api_key?: string;
+  api_base: string;
+  model: string;
+  display_name?: string;
+  api_format?: string;
+  thinking_effort?: string | null;
+  is_shared?: boolean;
 };
 
 export type LlmCredentialMetadata = {
   id: string;
   provider: string;
+  display_name?: string | null;
+  api_format?: string;
   api_base: string | null;
   model: string | null;
+  thinking_effort?: string | null;
+  is_shared?: boolean;
+  is_owner?: boolean;
+  can_edit?: boolean;
   configured: boolean;
   masked_suffix: string | null;
   requires_reentry: boolean;
   updated_at: string;
+};
+
+export type LlmCredentialListResult = {
+  credentials: LlmCredentialMetadata[];
+  can_manage_shared: boolean;
+};
+
+export type ThinkingOption = {
+  value: string;
+  label: string;
+  description: string;
+};
+
+export type ProviderPreset = {
+  id: string;
+  label: string;
+  api_format: string;
+  default_api_base: string;
+  suggested_models: string[];
+  thinking_options?: ThinkingOption[];
+  requires_api_key: boolean;
+  description: string;
+  is_custom: boolean;
+};
+
+export type ApiFormatOption = {
+  id: string;
+  label: string;
+  description: string;
+};
+
+export type ProviderCatalog = {
+  presets: ProviderPreset[];
+  api_formats: ApiFormatOption[];
+  thinking_options_by_format?: Record<string, ThinkingOption[]>;
+};
+
+export type CredentialConnectionTestResult = {
+  ok: boolean;
+  provider: string;
+  model: string;
+  api_format: string;
+  latency_ms: number | null;
+  message: string;
+};
+
+export type DiscoveredModelItem = {
+  id: string;
+  label: string | null;
+  owned_by: string | null;
+};
+
+export type ModelDiscoveryRequest = {
+  provider: string;
+  api_format?: string;
+  api_base: string;
+  api_key?: string;
+  credential_id?: string;
+};
+
+export type ModelDiscoveryResult = {
+  ok: boolean;
+  provider: string;
+  api_format: string;
+  latency_ms: number | null;
+  models: DiscoveredModelItem[];
+  message: string;
+};
+
+export type LlmProviderRouting = {
+  default_credential_id: string | null;
+  translation_credential_id: string | null;
+  qa_credential_id: string | null;
+  paper_map_credential_id: string | null;
+  render_repair_credential_id: string | null;
 };
 
 export type DefaultLlmCredential = {
@@ -101,6 +197,79 @@ export async function replaceDefaultLlmCredential(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(value),
   }));
+}
+
+export async function getProviderCatalog(): Promise<ProviderCatalog> {
+  return parseResponse(await apiFetch(`${API_BASE}/credentials/providers`, { cache: "no-store" }));
+}
+
+export async function listLlmCredentialsWithAccess(): Promise<LlmCredentialListResult> {
+  const result = await parseResponse<{
+    credentials: LlmCredentialMetadata[];
+    can_manage_shared?: boolean;
+  }>(
+    await apiFetch(`${API_BASE}/credentials`, { cache: "no-store" }),
+  );
+  return {
+    credentials: result.credentials,
+    can_manage_shared: Boolean(result.can_manage_shared),
+  };
+}
+
+export async function listLlmCredentials(): Promise<LlmCredentialMetadata[]> {
+  const result = await listLlmCredentialsWithAccess();
+  return result.credentials;
+}
+
+export async function createLlmCredential(
+  value: LlmCredentialWrite,
+): Promise<LlmCredentialMetadata> {
+  return parseResponse(await apiFetch(`${API_BASE}/credentials`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(value),
+  }));
+}
+
+export async function updateLlmCredential(
+  credentialId: string,
+  value: LlmCredentialUpdate,
+): Promise<LlmCredentialMetadata> {
+  return parseResponse(await apiFetch(`${API_BASE}/credentials/${encodeURIComponent(credentialId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(value),
+  }));
+}
+
+export async function deleteLlmCredential(credentialId: string): Promise<void> {
+  return parseResponse<void>(
+    await apiFetch(`${API_BASE}/credentials/${encodeURIComponent(credentialId)}`, {
+      method: "DELETE",
+    }),
+  );
+}
+
+export async function testLlmCredential(
+  credentialId: string,
+): Promise<CredentialConnectionTestResult> {
+  return parseResponse(
+    await apiFetch(`${API_BASE}/credentials/${encodeURIComponent(credentialId)}/test`, {
+      method: "POST",
+    }),
+  );
+}
+
+export async function discoverProviderModels(
+  input: ModelDiscoveryRequest,
+): Promise<ModelDiscoveryResult> {
+  return parseResponse(
+    await apiFetch(`${API_BASE}/credentials/discover-models`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    }),
+  );
 }
 
 export type PaperTask = {
@@ -311,6 +480,8 @@ export type ManagedUser = {
   is_installation_owner: boolean;
   created_at: string;
   updated_at: string;
+  paper_count: number;
+  last_active_at: string | null;
 };
 
 export async function listManagedUsers(): Promise<ManagedUser[]> {
@@ -343,9 +514,16 @@ export type InvitationSummary = {
   redeemed_by_username: string | null;
   redeemed_by_display_name: string | null;
   revoked_at: string | null;
+  can_copy?: boolean;
 };
 
 export type CreatedInvitation = InvitationSummary & {
+  registration_url: string;
+};
+
+export type CopiedInvitation = {
+  id: string;
+  masked_hint: string;
   registration_url: string;
 };
 
@@ -377,11 +555,259 @@ export async function getInvitation(invitationId: string): Promise<InvitationSum
   ));
 }
 
+export async function copyInvitationRegistrationUrl(
+  invitationId: string,
+): Promise<CopiedInvitation> {
+  return parseResponse(await apiFetch(
+    `${API_BASE}/admin/invitations/${encodeURIComponent(invitationId)}/copy`,
+    { method: "POST" },
+  ));
+}
+
 export async function revokeInvitation(invitationId: string): Promise<InvitationSummary> {
   return parseResponse(await apiFetch(
     `${API_BASE}/admin/invitations/${encodeURIComponent(invitationId)}/revoke`,
     { method: "POST" },
   ));
+}
+
+export type AdminWorkerStatus =
+  | "STARTING"
+  | "IDLE"
+  | "WORKING"
+  | "DRAINING"
+  | "STOPPED"
+  | "STALE";
+
+export type AdminWorkerItem = {
+  worker_id: string;
+  status: AdminWorkerStatus;
+  pid: number | null;
+  started_at: string | null;
+  last_work_at: string | null;
+  last_heartbeat_at: string | null;
+  active_tasks: number;
+  task_capacity: number;
+  current_task_types: string[];
+  succeeded_tasks: number;
+  failed_tasks: number;
+  running_tasks: number;
+  total_tasks: number;
+  can_stop: boolean;
+};
+
+export type AdminTaskStatus =
+  | "QUEUED"
+  | "RUNNING"
+  | "SUCCEEDED"
+  | "FAILED"
+  | "CANCELLED";
+
+export type AdminWorkerTaskStats = {
+  succeeded_tasks: number;
+  failed_tasks: number;
+  running_tasks: number;
+  total_tasks: number;
+};
+
+export type AdminWorkerTaskExecutionItem = {
+  id: string;
+  task_id: string;
+  worker_id: string;
+  task_type: string;
+  status: AdminTaskStatus;
+  attempt_number: number;
+  paper_id: string | null;
+  paper_title: string | null;
+  arxiv_id: string | null;
+  arxiv_version: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_ms: number | null;
+  error_code: string | null;
+  error_message: string | null;
+};
+
+export type AdminWorkerTasksPage = {
+  worker_id: string;
+  stats: AdminWorkerTaskStats;
+  page: number;
+  page_size: number;
+  total: number;
+  total_pages: number;
+  items: AdminWorkerTaskExecutionItem[];
+};
+
+export type AdminTaskItem = {
+  id: string;
+  task_type: string;
+  status: AdminTaskStatus;
+  priority: number;
+  attempt_count: number;
+  max_attempts: number;
+  worker_id: string | null;
+  paper_id: string | null;
+  paper_title: string | null;
+  arxiv_id: string | null;
+  arxiv_version: string | null;
+  created_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  duration_ms: number | null;
+  error_code: string | null;
+  error_message: string | null;
+};
+
+export type AdminTasksPage = {
+  page: number;
+  page_size: number;
+  total: number;
+  total_pages: number;
+  status_counts: Record<string, number>;
+  items: AdminTaskItem[];
+};
+
+export type AdminWorkersResponse = {
+  managed: boolean;
+  max_workers: number;
+  llm_concurrency?: number;
+  min_llm_concurrency?: number;
+  max_llm_concurrency?: number;
+  items: AdminWorkerItem[];
+};
+
+export type AdminWorkerConcurrencyResponse = {
+  llm_concurrency: number;
+  min_llm_concurrency: number;
+  max_llm_concurrency: number;
+};
+
+export type AdminRuntimeLastActivity = {
+  at: string;
+  actor_username: string | null;
+  summary: string;
+};
+
+export type AdminRuntimeOverview = {
+  total_papers: number;
+  ready_papers: number;
+  processing_papers: number;
+  failed_papers: number;
+  total_annotations: number;
+  total_annotation_comments: number;
+  total_users: number;
+  active_users: number;
+  disabled_users: number;
+  active_invitations: number;
+  last_activity: AdminRuntimeLastActivity | null;
+};
+
+export type AdminSystemLoadSample = {
+  timestamp: string;
+  cpu_percent: number;
+  memory_percent: number;
+  load_1m: number;
+  queued_tasks: number;
+  running_tasks: number;
+  active_workers: number;
+};
+
+export type AdminSystemLoad = {
+  cpu_count: number;
+  load_1m: number;
+  load_5m: number;
+  load_15m: number;
+  cpu_percent: number;
+  memory_percent: number;
+  memory_used_bytes: number;
+  memory_total_bytes: number;
+  container_memory_bytes: number | null;
+  disk_percent: number;
+  disk_used_bytes: number;
+  disk_total_bytes: number;
+  uptime_seconds: number;
+  sample_interval_seconds: number;
+  history: AdminSystemLoadSample[];
+};
+
+export type AdminRuntimeSnapshot = {
+  schema: string[];
+  required_schema: string;
+  installation_state: string;
+  jobs: Record<string, number>;
+  oldest_queued_age_seconds: number | null;
+  overview: AdminRuntimeOverview;
+  system_load: AdminSystemLoad | null;
+  workers: AdminWorkersResponse;
+  scheduler?: {
+    policy: string;
+    active_queued_lanes: number;
+  };
+};
+
+export async function getAdminRuntime(): Promise<AdminRuntimeSnapshot> {
+  return parseResponse(await apiFetch(`${API_BASE}/admin/runtime`, { cache: "no-store" }));
+}
+
+export async function listAdminWorkers(): Promise<AdminWorkersResponse> {
+  return parseResponse(await apiFetch(`${API_BASE}/admin/workers`, { cache: "no-store" }));
+}
+
+export async function updateAdminWorkerConcurrency(
+  llmConcurrency: number,
+): Promise<AdminWorkerConcurrencyResponse> {
+  return parseResponse(
+    await apiFetch(`${API_BASE}/admin/workers/concurrency`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ llm_concurrency: llmConcurrency }),
+    }),
+  );
+}
+
+export async function startAdminWorker(): Promise<{ worker: AdminWorkerItem }> {
+  return parseResponse(await apiFetch(`${API_BASE}/admin/workers`, { method: "POST" }));
+}
+
+export async function stopAdminWorker(workerId: string): Promise<{ worker: AdminWorkerItem }> {
+  return parseResponse(await apiFetch(
+    `${API_BASE}/admin/workers/${encodeURIComponent(workerId)}/stop`,
+    { method: "POST" },
+  ));
+}
+
+export async function getAdminWorkerTasks(
+  workerId: string,
+  page = 1,
+  pageSize = 15,
+): Promise<AdminWorkerTasksPage> {
+  const params = new URLSearchParams({
+    page: String(page),
+    page_size: String(pageSize),
+  });
+  return parseResponse(
+    await apiFetch(
+      `${API_BASE}/admin/workers/${encodeURIComponent(workerId)}/tasks?${params.toString()}`,
+      { cache: "no-store" },
+    ),
+  );
+}
+
+export async function getAdminTasks(options?: {
+  page?: number;
+  pageSize?: number;
+  status?: AdminTaskStatus | null;
+  workerId?: string | null;
+}): Promise<AdminTasksPage> {
+  const params = new URLSearchParams({
+    page: String(options?.page ?? 1),
+    page_size: String(options?.pageSize ?? 15),
+  });
+  if (options?.status) params.set("status", options.status);
+  if (options?.workerId) params.set("worker_id", options.workerId);
+  return parseResponse(
+    await apiFetch(`${API_BASE}/admin/tasks?${params.toString()}`, { cache: "no-store" }),
+  );
 }
 
 export type MeProfile = {
@@ -1286,8 +1712,16 @@ export type SettingsStatus = {
   llm_model: string | null;
   repair_render_reasoning_effort: "off" | "low" | "medium" | "high";
   translation_configured: boolean;
+  translation_provider?: string | null;
+  translation_model?: string | null;
   qa_configured: boolean;
+  qa_provider?: string | null;
+  qa_model?: string | null;
   qa_max_attempts: number;
+  paper_map_provider?: string | null;
+  paper_map_model?: string | null;
+  render_repair_provider?: string | null;
+  render_repair_model?: string | null;
   translation_target_language: string;
   translation_max_attempts: number;
   translation_system_prompt: string;
@@ -1297,6 +1731,22 @@ export type SettingsStatus = {
 
 export async function getSettingsStatus(): Promise<SettingsStatus> {
   return parseResponse(await apiFetch(`${API_BASE}/settings/status`, { cache: "no-store" }));
+}
+
+export async function getLlmProviderRouting(): Promise<LlmProviderRouting> {
+  return parseResponse(await apiFetch(`${API_BASE}/settings/llm-routing`, { cache: "no-store" }));
+}
+
+export async function updateLlmProviderRouting(
+  routing: LlmProviderRouting,
+): Promise<LlmProviderRouting> {
+  return parseResponse(
+    await apiFetch(`${API_BASE}/settings/llm-routing`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(routing),
+    }),
+  );
 }
 
 export async function updateAutomaticAiRepair(

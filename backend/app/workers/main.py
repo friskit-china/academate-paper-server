@@ -1,12 +1,13 @@
 import argparse
 import logging
+import os
 import sys
 from collections.abc import Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from threading import Lock
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from app.application.coordination import StartupBackfillCoordinator
 from app.application.credentials import (
@@ -22,8 +23,12 @@ from app.application.qa import ANSWER_QUESTION
 from app.application.server_maintenance import MaintenanceTick
 from app.application.settings import (
     AUTOMATIC_TRANSLATION_ENABLED_KEY,
+    WORKER_LLM_CONCURRENCY_MAX,
+    LlmProviderRouting,
     compose_translation_system_prompt,
     enabled_user_workspace_preferences,
+    get_llm_provider_routing,
+    get_worker_llm_concurrency,
     load_translation_system_prompt,
 )
 from app.application.task_access import TaskAccessRevoked, require_task_access
@@ -245,11 +250,26 @@ def _fail_task_authorization_denial(
     return True
 
 
+def _resolve_worker_id(explicit: str | None) -> str:
+    candidate = (explicit or os.environ.get("ACADEMATE_WORKER_ID") or "").strip()
+    if candidate:
+        try:
+            return str(UUID(candidate))
+        except ValueError:
+            logger.warning("invalid_configured_worker_id; generating fresh UUID")
+    return str(uuid4())
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Run the AcadeMate Paper task worker.")
     parser.add_argument(
         "--accept-external-toolchain-roots",
         action="store_true",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--worker-id",
+        default=None,
         help=argparse.SUPPRESS,
     )
     arguments = parser.parse_args(() if argv is None else argv)
@@ -292,14 +312,30 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
 
     clock = SystemClock()
-    worker_id = str(uuid4())
+    worker_id = _resolve_worker_id(arguments.worker_id)
+
+    def load_worker_llm_concurrency() -> int:
+        try:
+            with session_factory() as session:
+                return get_worker_llm_concurrency(
+                    session,
+                    default=settings.translation_concurrency,
+                )
+        except Exception as error:
+            logger.warning(
+                "worker_llm_concurrency_load_failed error=%s",
+                type(error).__name__,
+            )
+            return settings.translation_concurrency
+
+    current_concurrency = load_worker_llm_concurrency()
     lifecycle = WorkerLifecycle(
         instance_id=worker_id,
         stop_request=stop_request,
         clock=clock,
         heartbeat_store=DatabaseWorkerHeartbeatStore(session_factory),
         heartbeat_interval_seconds=settings.worker_heartbeat_seconds,
-        task_capacity=settings.translation_concurrency,
+        task_capacity=current_concurrency,
     )
     lifecycle.transition(WorkerRuntimeState.STARTING)
     task_lease_seconds = max(
@@ -499,7 +535,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         repair_reasoning_effort=settings.repair_render_reasoning_effort,
     )
 
-    def user_llm_credential(user_id: str):
+    def user_llm_credential(user_id: str, *, feature: str = "default"):
+        routing = LlmProviderRouting()
+        if credential_service is not None:
+            with session_factory() as routing_session:
+                routing = get_llm_provider_routing(routing_session, user_id=user_id)
         return select_llm_task_credential(
             credential_service=credential_service,
             user_id=user_id,
@@ -507,7 +547,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             environment_provider=settings.llm_provider,
             environment_api_base=settings.llm_api_base,
             environment_model=settings.llm_model,
+            preferred_credential_id=(
+                routing.credential_id_for(feature) if feature != "default" else None
+            ),
+            default_credential_id=routing.default_credential_id,
         )
+
+    def user_render_repair_credential(user_id: str):
+        return user_llm_credential(user_id, feature="render_repair")
 
     def automatic_translation_preferences(
         *,
@@ -524,7 +571,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     def run_provider_backfills():
         translation_totals = {"eligible": 0, "created": 0, "cached": 0}
         for preference in automatic_translation_preferences():
-            credential = user_llm_credential(preference.user_id)
+            credential = user_llm_credential(preference.user_id, feature="translation")
             if credential is not None:
                 base_system_prompt = load_translation_system_prompt(
                     session_factory,
@@ -549,7 +596,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         return (
             enqueue_failed_table_render_repairs(
                 session_factory,
-                credential_selector=user_llm_credential,
+                credential_selector=user_render_repair_credential,
             ),
             translation_totals,
         )
@@ -688,7 +735,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 paper_id=task.paper_id,
                 task_session_factory=task_session_factory,
             ):
-                credential = user_llm_credential(preference.user_id)
+                credential = user_llm_credential(preference.user_id, feature="translation")
                 if credential is None:
                     continue
                 base_system_prompt = load_translation_system_prompt(
@@ -845,7 +892,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                     session_factory,
                     render_task_id=task.id,
                     error_message=str(error),
-                    credential_selector=user_llm_credential,
+                    credential_selector=user_render_repair_credential,
                 )
                 if repair_task_id is not None:
                     logger.info(
@@ -865,7 +912,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 expected_lease_generation=task.lease_generation,
             )
         else:
-            error_code = type(error).__name__
+            error_code = getattr(error, "error_type", None) or type(error).__name__
             retryable = getattr(error, "retryable", True)
             expected_retry = retryable and task.attempt_count < task.max_attempts
             if task.task_type not in {"REPAIR_RENDER"}:
@@ -917,12 +964,15 @@ def main(argv: Sequence[str] | None = None) -> None:
                 logger.warning("task_authorization_revoked task_id=%s retry=False", task.id)
         finally:
             active_claims.discard(task.id, task.lease_generation)
+            lifecycle.record_work()
 
     executor = ThreadPoolExecutor(
-        max_workers=settings.translation_concurrency,
+        max_workers=WORKER_LLM_CONCURRENCY_MAX,
         thread_name_prefix="translation",
     )
     translation_futures: dict[Future[dict[str, Any]], Any] = {}
+    concurrency_refresh_interval_seconds = 2.0
+    last_concurrency_refresh = clock.monotonic() - concurrency_refresh_interval_seconds
 
     def publish_shutdown_heartbeat(
         state: WorkerRuntimeState,
@@ -940,6 +990,19 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     try:
         while lifecycle.accepting_tasks:
+            now_monotonic = clock.monotonic()
+            if now_monotonic - last_concurrency_refresh >= concurrency_refresh_interval_seconds:
+                last_concurrency_refresh = now_monotonic
+                next_concurrency = load_worker_llm_concurrency()
+                if next_concurrency != current_concurrency:
+                    logger.info(
+                        "worker_llm_concurrency_updated worker_id=%s previous=%s current=%s",
+                        worker_id,
+                        current_concurrency,
+                        next_concurrency,
+                    )
+                    current_concurrency = next_concurrency
+                    lifecycle.set_task_capacity(current_concurrency)
             for future in [item for item in translation_futures if item.done()]:
                 task = translation_futures.pop(future)
                 try:
@@ -949,7 +1012,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             lifecycle.heartbeat(active_tasks=len(translation_futures))
             if not lifecycle.accepting_tasks:
                 break
-            if len(translation_futures) >= settings.translation_concurrency:
+            if len(translation_futures) >= current_concurrency:
                 lifecycle.wait_for_stop(min(settings.worker_poll_seconds, 0.1))
                 continue
             task = queue.claim(worker_id)

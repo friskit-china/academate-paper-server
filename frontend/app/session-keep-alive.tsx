@@ -12,7 +12,7 @@ export function SessionKeepAlive() {
   const pathname = usePathname();
   const capabilities = useRuntimeCapabilities();
   useEffect(() => {
-    const protectedPage = ["/library", "/papers", "/arxiv", "/settings", "/users", "/onboarding"]
+    const protectedPage = ["/library", "/papers", "/arxiv", "/settings", "/admin", "/users", "/onboarding"]
       .some((path) => pathname === path || pathname?.startsWith(`${path}/`));
     if (!protectedPage || capabilities?.setup_state !== "READY"
         || capabilities.identity_mode !== "AUTHENTICATED") return;

@@ -45,3 +45,27 @@ test("PDF-only notice follows metadata assets and precedes the reading workspace
   assert.ok(notice > sourceAssets);
   assert.ok(readingWorkspace > notice);
 });
+
+test("PDF figures render natively with adaptive aspect-ratio frames and image fallback", async () => {
+  const styles = await readFile(new URL("../app/styles.css", import.meta.url), "utf8");
+  assert.match(source, /function assetDimensions/);
+  assert.match(source, /--pdf-aspect-ratio/);
+  assert.match(source, /figure-pdf-frame figure-pdf-adaptive/);
+  assert.match(source, /#page=1&toolbar=0&navpanes=0&scrollbar=0&view=Fit/);
+  assert.match(source, /function pdfPreviewImageUrl/);
+  assert.match(source, /preview=image/);
+  assert.match(source, /打开原始 PDF/);
+  assert.match(styles, /\.figure-pdf-frame\.figure-pdf-adaptive/);
+  assert.match(styles, /width:\s*min\(100%,\s*calc\(680px \* var\(--pdf-aspect-ratio/);
+  assert.match(styles, /\.pdf-document-viewport-adaptive\s*\{[^}]*padding:\s*0/);
+});
+
+test("rendered LaTeX tables use live vector SVG objects with adaptive dimensions", async () => {
+  const styles = await readFile(new URL("../app/styles.css", import.meta.url), "utf8");
+  assert.match(source, /function svgAssetDimensions/);
+  assert.match(source, /className="svg-vector-frame"/);
+  assert.match(source, /type="image\/svg\+xml"/);
+  assert.match(source, /className="media-lightbox-svg-frame"/);
+  assert.match(styles, /\.svg-vector-frame\s*\{/);
+  assert.match(styles, /\.media-lightbox-svg-frame\s*\{/);
+});

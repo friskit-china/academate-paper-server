@@ -6,7 +6,7 @@ import secrets
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -18,9 +18,11 @@ from app.application.invitations import (
     InvitationNotRevocableError,
     InvitationRecord,
     InvitationRepository,
+    InvitationSecretFactory,
     InvitationStateError,
 )
 from app.domain.auth import Permission
+from app.domain.credentials import CipherEnvelope
 from app.domain.invitations import (
     InvitationIssuerChannel,
     InvitationStatus,
@@ -34,6 +36,7 @@ from app.infrastructure.db.models import (
     InstallationStateModel,
     UserModel,
     WorkspaceInvitationModel,
+    WorkspaceInvitationSecretModel,
     WorkspaceMembershipModel,
 )
 
@@ -96,6 +99,7 @@ class DatabaseInvitationRepository(InvitationRepository):
         label: str | None,
         expires_at: datetime,
         now: datetime,
+        secret_envelope_factory: InvitationSecretFactory | None = None,
     ) -> InvitationRecord:
         session = self.session_factory()
         try:
@@ -121,7 +125,26 @@ class DatabaseInvitationRepository(InvitationRepository):
             )
             session.add(invitation)
             session.flush()
-            record = self._record(session, invitation, installation.state_version)
+            secret: WorkspaceInvitationSecretModel | None = None
+            if secret_envelope_factory is not None:
+                envelope = secret_envelope_factory(invitation_id, workspace_id)
+                secret = WorkspaceInvitationSecretModel(
+                    invitation_id=invitation_id,
+                    ciphertext=envelope.ciphertext,
+                    nonce=envelope.nonce,
+                    encryption_algorithm=envelope.algorithm,
+                    key_version=envelope.key_version,
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(secret)
+                session.flush()
+            record = self._record(
+                session,
+                invitation,
+                installation.state_version,
+                secret=secret,
+            )
             session.commit()
             return record
         except IntegrityError as error:
@@ -155,8 +178,26 @@ class DatabaseInvitationRepository(InvitationRepository):
                     )
                 ).all()
             )
+            invitation_ids = [invitation.id for invitation in invitations]
+            secrets_by_id = (
+                {
+                    secret.invitation_id: secret
+                    for secret in session.scalars(
+                        select(WorkspaceInvitationSecretModel).where(
+                            WorkspaceInvitationSecretModel.invitation_id.in_(invitation_ids)
+                        )
+                    ).all()
+                }
+                if invitation_ids
+                else {}
+            )
             return tuple(
-                self._record(session, invitation, installation.state_version)
+                self._record(
+                    session,
+                    invitation,
+                    installation.state_version,
+                    secret=secrets_by_id.get(invitation.id),
+                )
                 for invitation in invitations
             )
 
@@ -181,7 +222,13 @@ class DatabaseInvitationRepository(InvitationRepository):
             )
             if invitation is None:
                 raise InvitationNotFoundError("Invitation was not found.")
-            return self._record(session, invitation, installation.state_version)
+            secret = session.get(WorkspaceInvitationSecretModel, invitation.id)
+            return self._record(
+                session,
+                invitation,
+                installation.state_version,
+                secret=secret,
+            )
 
     def revoke(
         self,
@@ -224,7 +271,12 @@ class DatabaseInvitationRepository(InvitationRepository):
                 now=now,
             )
             if lifecycle is InvitationStatus.REVOKED:
-                record = self._record(session, invitation, installation.state_version)
+                record = self._record(
+                    session,
+                    invitation,
+                    installation.state_version,
+                    secret=None,
+                )
                 session.rollback()
                 return record
             if lifecycle is not InvitationStatus.ACTIVE:
@@ -233,8 +285,18 @@ class DatabaseInvitationRepository(InvitationRepository):
                 )
             invitation.revoked_at = now
             invitation.updated_at = now
+            session.execute(
+                delete(WorkspaceInvitationSecretModel).where(
+                    WorkspaceInvitationSecretModel.invitation_id == invitation.id
+                )
+            )
             session.flush()
-            record = self._record(session, invitation, installation.state_version)
+            record = self._record(
+                session,
+                invitation,
+                installation.state_version,
+                secret=None,
+            )
             session.commit()
             return record
         except BaseException:
@@ -324,6 +386,8 @@ class DatabaseInvitationRepository(InvitationRepository):
         session: Session,
         invitation: WorkspaceInvitationModel,
         current_installation_state_version: int,
+        *,
+        secret: WorkspaceInvitationSecretModel | None = None,
     ) -> InvitationRecord:
         try:
             issuer_channel = InvitationIssuerChannel(invitation.issuer_channel)
@@ -334,6 +398,16 @@ class DatabaseInvitationRepository(InvitationRepository):
         redeemed_by = (
             session.get(UserModel, invitation.redeemed_by_user_id)
             if invitation.redeemed_by_user_id is not None
+            else None
+        )
+        secret_envelope = (
+            CipherEnvelope(
+                algorithm=secret.encryption_algorithm,
+                key_version=secret.key_version,
+                nonce=secret.nonce,
+                ciphertext=secret.ciphertext,
+            )
+            if secret is not None
             else None
         )
         return InvitationRecord(
@@ -363,4 +437,6 @@ class DatabaseInvitationRepository(InvitationRepository):
             created_at=_aware_utc(invitation.created_at),
             updated_at=_aware_utc(invitation.updated_at),
             current_installation_state_version=current_installation_state_version,
+            token_digest=invitation.token_digest,
+            secret_envelope=secret_envelope,
         )

@@ -99,7 +99,7 @@ class Settings(BaseSettings):
     translation_target_language: str = "zh-CN"
     translation_timeout_seconds: int = Field(default=60, ge=5, le=300)
     translation_max_attempts: int = Field(default=4, ge=1, le=10)
-    translation_concurrency: int = Field(default=2, ge=1, le=8)
+    translation_concurrency: int = Field(default=1, ge=1, le=8)
     qa_timeout_seconds: int = Field(default=90, ge=5, le=300)
     qa_max_attempts: int = Field(default=4, ge=1, le=10)
     qa_context_token_budget: int = Field(default=12_000, ge=1_000, le=100_000)

@@ -160,5 +160,7 @@ def require_task_access(session, task) -> None:
         _deny()
     if task.credential_id:
         credential = session.get(UserLlmCredentialModel, task.credential_id)
-        if credential is None or credential.user_id != task.requested_by_user_id:
+        if credential is None or (
+            credential.user_id != task.requested_by_user_id and not credential.is_shared
+        ):
             _deny()

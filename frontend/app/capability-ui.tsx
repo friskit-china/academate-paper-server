@@ -13,16 +13,25 @@ import { useRuntimeCapabilities } from "./runtime-capability-provider";
 
 export function CapabilityNavigation() {
   const capabilities = useRuntimeCapabilities();
+  const pathname = usePathname();
   const [canManageAdministration, setCanManageAdministration] = useState(false);
   const navigation = getRegisteredNavigation(capabilities);
-  const shouldResolveAdministration = capabilities?.identity_mode === "AUTHENTICATED"
+  const isAnonymousRoute = pathname === "/login"
+    || pathname === "/register"
+    || pathname === "/setup"
+    || pathname === "/local-launch";
+  const shouldResolveAdministration = !isAnonymousRoute
+    && capabilities?.identity_mode === "AUTHENTICATED"
     && (
       capabilities.capabilities.user_management
       || capabilities.capabilities.invitations
     );
 
   useEffect(() => {
-    if (!shouldResolveAdministration) return;
+    if (!shouldResolveAdministration) {
+      setCanManageAdministration(false);
+      return;
+    }
     let cancelled = false;
     void getWebSessionStatus()
       .then((status) => {
@@ -38,16 +47,44 @@ export function CapabilityNavigation() {
     return () => {
       cancelled = true;
     };
-  }, [shouldResolveAdministration]);
+  }, [shouldResolveAdministration, pathname]);
 
   if (navigation.length === 0) return null;
 
+  const primaryNavigation = navigation.filter((item) => item.id !== "admin");
+  const adminNavigation = canManageAdministration
+    ? navigation.find((item) => item.id === "admin")
+    : undefined;
+
   return (
-    <nav aria-label="主要导航">
-      {navigation.filter((item) => item.id !== "users" || canManageAdministration).map((item) => (
-        <Link href={item.href} key={item.id}>{item.label}</Link>
-      ))}
-    </nav>
+    <>
+      {primaryNavigation.length > 0 ? (
+        <nav aria-label="主要导航">
+          {primaryNavigation.map((item) => {
+            const active = pathname === item.href || pathname?.startsWith(`${item.href}/`);
+            return (
+              <Link
+                aria-current={active ? "page" : undefined}
+                className={active ? "is-active" : undefined}
+                href={item.href}
+                key={item.id}
+              >
+                {item.label}
+              </Link>
+            );
+          })}
+        </nav>
+      ) : null}
+      {adminNavigation !== undefined ? (
+        <Link
+          aria-current={pathname === adminNavigation.href || pathname?.startsWith(`${adminNavigation.href}/`) ? "page" : undefined}
+          className={`topbar-admin-link${pathname === adminNavigation.href || pathname?.startsWith(`${adminNavigation.href}/`) ? " is-active" : ""}`}
+          href={adminNavigation.href}
+        >
+          {adminNavigation.label}
+        </Link>
+      ) : null}
+    </>
   );
 }
 

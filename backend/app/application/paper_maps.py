@@ -8,6 +8,10 @@ import uuid
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from app.application.libraries import (
+    has_current_library_access,
+    is_multi_user_installation,
+)
 from app.application.paper_map_questions import (
     QUESTION_LIBRARY_VERSION,
     question_candidates,
@@ -139,11 +143,15 @@ def build_plan_request(
     paper_map: PaperMapModel,
     *,
     workspace_id: str,
+    requested_by_user_id: str | None = None,
     token_budget: int,
     max_output_tokens: int,
 ) -> PaperMapPlanRequest:
-    if paper_map.workspace_id != workspace_id:
-        raise ValueError("The visual map is outside the task workspace.")
+    if paper_map.workspace_id != workspace_id or (
+        requested_by_user_id is not None
+        and paper_map.requested_by_user_id != requested_by_user_id
+    ):
+        raise ValueError("The visual map is outside the task user scope.")
     paper = session.scalar(
         select(PaperModel)
         .join(LibraryItemModel, LibraryItemModel.paper_id == PaperModel.id)
@@ -202,15 +210,17 @@ def build_answer_request(
     question: PaperMapQuestionModel,
     *,
     workspace_id: str,
+    requested_by_user_id: str | None = None,
     token_budget: int,
     max_output_tokens: int,
 ) -> PaperMapAnswerRequest:
-    paper_map = session.scalar(
-        select(PaperMapModel).where(
-            PaperMapModel.id == question.map_id,
-            PaperMapModel.workspace_id == workspace_id,
-        )
-    )
+    filters = [
+        PaperMapModel.id == question.map_id,
+        PaperMapModel.workspace_id == workspace_id,
+    ]
+    if requested_by_user_id is not None:
+        filters.append(PaperMapModel.requested_by_user_id == requested_by_user_id)
+    paper_map = session.scalar(select(PaperMapModel).where(*filters))
     paper = None
     if paper_map is not None:
         paper = session.scalar(
@@ -363,12 +373,14 @@ def current_paper_map(
     paper_id: str,
     *,
     workspace_id: str,
+    user_id: str,
 ) -> PaperMapModel | None:
     return session.scalar(
         select(PaperMapModel)
         .where(
             PaperMapModel.paper_id == paper_id,
             PaperMapModel.workspace_id == workspace_id,
+            PaperMapModel.requested_by_user_id == user_id,
         )
         .order_by(PaperMapModel.generation.desc())
         .limit(1)
@@ -396,6 +408,13 @@ def _require_workspace_request_context(
     )
     if requester_membership is None or library_item is None:
         raise ValueError("The requester cannot access this paper in the selected workspace.")
+    if is_multi_user_installation(session) and not has_current_library_access(
+        session,
+        user_id=requested_by_user_id,
+        workspace_id=workspace_id,
+        paper_id=paper_id,
+    ):
+        raise ValueError("The requester cannot access this paper in the selected workspace.")
 
 
 def schedule_paper_map(
@@ -421,6 +440,7 @@ def schedule_paper_map(
                 select(func.coalesce(func.max(PaperMapModel.generation), 0)).where(
                     PaperMapModel.paper_id == paper.id,
                     PaperMapModel.workspace_id == workspace_id,
+                    PaperMapModel.requested_by_user_id == requested_by_user_id,
                 )
             )
             or 0
@@ -442,7 +462,7 @@ def schedule_paper_map(
     )
     session.add(paper_map)
     session.flush()
-    scope = TaskScope.workspace_derived(
+    scope = TaskScope.user_private(
         workspace_id=workspace_id,
         requested_by_user_id=requested_by_user_id,
         credential_id=credential_id,
@@ -477,6 +497,7 @@ def schedule_question_answer(
         select(PaperMapModel).where(
             PaperMapModel.id == question.map_id,
             PaperMapModel.workspace_id == workspace_id,
+            PaperMapModel.requested_by_user_id == requested_by_user_id,
         )
     )
     if paper_map is None:
@@ -494,7 +515,7 @@ def schedule_question_answer(
     question.error_code = None
     question.error_message = None
     question.completed_at = None
-    scope = TaskScope.workspace_derived(
+    scope = TaskScope.user_private(
         workspace_id=workspace_id,
         requested_by_user_id=requested_by_user_id,
         credential_id=credential_id,
@@ -537,6 +558,7 @@ def create_followup_question(
         select(PaperMapModel).where(
             PaperMapModel.id == anchor.map_id,
             PaperMapModel.workspace_id == workspace_id,
+            PaperMapModel.requested_by_user_id == requested_by_user_id,
         )
     )
     if paper_map is None:

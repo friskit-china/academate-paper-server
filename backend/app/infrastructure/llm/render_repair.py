@@ -8,14 +8,31 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
+from app.domain.llm_providers import API_FORMAT_OPENAI_COMPATIBLE, normalize_api_format
+from app.infrastructure.llm.chat_client import (
+    ChatTransportError,
+    call_structured_chat,
+    decode_structured_json,
+    resolve_chat_endpoint,
+)
 from app.infrastructure.llm.provider_http import (
+    classify_provider_http_error,
     provider_http_error_message,
     read_provider_http_error,
 )
 
 
 class RenderRepairError(RuntimeError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        error_type: str | None = None,
+        retryable: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.error_type = error_type
+        self.retryable = retryable
 
 
 ReasoningEffort = Literal["off", "low", "medium", "high"]
@@ -194,6 +211,7 @@ class OpenAIResponsesRenderRepairClient:
     api_base: str = ""
     timeout_seconds: int = 60
     reasoning_effort: ReasoningEffort = "off"
+    thinking_effort: str | None = None
 
     def _endpoint(self) -> str:
         base = self.api_base.strip().rstrip("/") or "https://api.openai.com/v1"
@@ -232,7 +250,15 @@ class OpenAIResponsesRenderRepairClient:
                 }
             },
         }
-        payload.update(_openai_reasoning_parameters(self.reasoning_effort))
+        if self.thinking_effort is not None:
+            effort = self.thinking_effort.strip()
+            lowered = effort.lower()
+            if effort and lowered not in {"auto", "off", "disabled", "none", "false"}:
+                payload["reasoning"] = {
+                    "effort": "medium" if lowered in {"on", "enabled", "true"} else effort
+                }
+        else:
+            payload.update(_openai_reasoning_parameters(self.reasoning_effort))
         client_request_id = str(uuid.uuid4())
         request = urllib.request.Request(
             self._endpoint(),
@@ -248,7 +274,13 @@ class OpenAIResponsesRenderRepairClient:
             with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
                 result = json.load(response)
         except urllib.error.HTTPError as error:
-            raise RenderRepairError(_http_error_message(error, client_request_id)) from error
+            diagnostic = read_provider_http_error(error, client_request_id)
+            error_type, retryable = classify_provider_http_error(diagnostic)
+            raise RenderRepairError(
+                provider_http_error_message("LLM render repair", diagnostic),
+                error_type=error_type,
+                retryable=retryable,
+            ) from error
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
             raise RenderRepairError(f"LLM render repair request failed: {error}") from error
 
@@ -279,12 +311,20 @@ class OpenAICompatibleChatRenderRepairClient:
     timeout_seconds: int = 60
     provider: str = "openai_compatible"
     reasoning_effort: ReasoningEffort = "off"
+    api_format: str = API_FORMAT_OPENAI_COMPATIBLE
+    thinking_effort: str | None = None
 
     def _endpoint(self) -> str:
         base = self.api_base.strip().rstrip("/")
         if not base:
             raise RenderRepairError("The configured LLM API base URL is empty.")
-        return base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        resolved_format = normalize_api_format(self.api_format, provider=self.provider)
+        return resolve_chat_endpoint(
+            api_base=base,
+            api_format=resolved_format,
+            provider=self.provider,
+            model=self.model,
+        )
 
     def repair(
         self,
@@ -295,6 +335,8 @@ class OpenAICompatibleChatRenderRepairClient:
         error_message: str,
         available_assets: list[str],
     ) -> dict[str, Any]:
+        if not self.api_base.strip():
+            raise RenderRepairError("The configured LLM API base URL is empty.")
         prompt = _repair_prompt(
             block_type=block_type,
             source_latex=source_latex,
@@ -302,53 +344,46 @@ class OpenAICompatibleChatRenderRepairClient:
             error_message=error_message,
             available_assets=available_assets,
         )
-        payload = {
-            "model": self.model,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        f"{RENDER_REPAIR_SYSTEM_PROMPT}\nJSON schema:\n"
-                        f"{json.dumps(_repair_schema(), ensure_ascii=False)}"
-                    ),
-                },
-                {"role": "user", "content": prompt},
-            ],
-            "response_format": {"type": "json_object"},
-            "stream": False,
-        }
-        payload.update(_chat_reasoning_parameters(self.provider, self.reasoning_effort))
-        client_request_id = str(uuid.uuid4())
-        request = urllib.request.Request(
-            self._endpoint(),
-            data=json.dumps(payload).encode(),
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-                "X-Client-Request-Id": client_request_id,
-            },
-            method="POST",
+        system_content = (
+            f"{RENDER_REPAIR_SYSTEM_PROMPT}\nJSON schema:\n"
+            f"{json.dumps(_repair_schema(), ensure_ascii=False)}"
+        )
+        resolved_format = normalize_api_format(self.api_format, provider=self.provider)
+        extra_body = (
+            _chat_reasoning_parameters(self.provider, self.reasoning_effort)
+            if self.thinking_effort is None and resolved_format == API_FORMAT_OPENAI_COMPATIBLE
+            else None
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
-                result = json.load(response)
-        except urllib.error.HTTPError as error:
-            raise RenderRepairError(_http_error_message(error, client_request_id)) from error
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+            response = call_structured_chat(
+                api_key=self.api_key,
+                model=self.model,
+                api_base=self.api_base,
+                provider=self.provider,
+                api_format=resolved_format,
+                system_content=system_content,
+                user_content=prompt,
+                timeout_seconds=self.timeout_seconds,
+                json_mode=True,
+                thinking_enabled=None,
+                thinking_effort=self.thinking_effort,
+                extra_body=extra_body,
+            )
+        except ChatTransportError as error:
+            if error.kind == "http" and error.diagnostic is not None:
+                error_type, retryable = classify_provider_http_error(error.diagnostic)
+                raise RenderRepairError(
+                    provider_http_error_message("LLM render repair", error.diagnostic),
+                    error_type=error_type,
+                    retryable=retryable,
+                ) from error
             raise RenderRepairError(f"LLM render repair request failed: {error}") from error
 
-        try:
-            output_text = result["choices"][0]["message"]["content"]
-        except (KeyError, IndexError, TypeError) as error:
-            raise RenderRepairError(
-                "LLM render repair returned no structured text output."
-            ) from error
-        if not isinstance(output_text, str) or not output_text.strip():
+        if not response.text.strip():
             raise RenderRepairError("LLM render repair returned no structured text output.")
-        try:
-            repaired = json.loads(output_text)
-        except json.JSONDecodeError as error:
-            raise RenderRepairError("LLM render repair returned invalid JSON.") from error
+        repaired = decode_structured_json(response.text)
+        if repaired is None:
+            raise RenderRepairError("LLM render repair returned invalid JSON.")
         return _validate_repaired_payload(repaired, available_assets)
 
 
@@ -362,21 +397,40 @@ def build_render_repair_client(
     api_base: str,
     provider: str,
     reasoning_effort: ReasoningEffort = "off",
+    api_format: str | None = None,
+    thinking_effort: str | None = None,
 ) -> RenderRepairClient:
     normalized_provider = provider.strip().lower()
-    if normalized_provider == "openai":
+    if (
+        normalized_provider == "openai"
+        and (api_format is None or api_format == API_FORMAT_OPENAI_COMPATIBLE)
+        and (
+            not api_base.strip()
+            or "api.openai.com" in api_base
+            or api_base.rstrip("/").endswith("/responses")
+        )
+    ):
         return OpenAIResponsesRenderRepairClient(
             api_key=api_key,
             model=model,
             api_base=api_base,
             reasoning_effort=reasoning_effort,
+            thinking_effort=thinking_effort,
         )
-    if normalized_provider in SUPPORTED_LLM_PROVIDERS:
-        return OpenAICompatibleChatRenderRepairClient(
-            api_key=api_key,
-            model=model,
-            api_base=api_base,
+    try:
+        resolved_format = normalize_api_format(
+            api_format,
             provider=normalized_provider,
-            reasoning_effort=reasoning_effort,
+            strict_provider=(api_format is None),
         )
-    raise ValueError(f"Unsupported LLM provider: {provider}")
+    except ValueError as error:
+        raise ValueError(f"Unsupported LLM provider: {provider}") from error
+    return OpenAICompatibleChatRenderRepairClient(
+        api_key=api_key,
+        model=model,
+        api_base=api_base,
+        provider=normalized_provider,
+        reasoning_effort=reasoning_effort,
+        api_format=resolved_format,
+        thinking_effort=thinking_effort,
+    )

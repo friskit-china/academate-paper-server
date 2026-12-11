@@ -1343,6 +1343,8 @@ h1, h2, h3, p { margin-top: 0; }
 .credential-settings-card select { background: #fbfcfa; border: 1px solid var(--line); border-radius: 10px; color: var(--ink); font: inherit; font-size: 13px; padding: 10px 12px; width: 100%; }
 .credential-settings-card input:focus,
 .credential-settings-card select:focus { border-color: #8daf94; box-shadow: 0 0 0 3px rgba(87, 127, 98, 0.12); outline: none; }
+.password-settings-form { display: grid; gap: 14px; }
+.password-settings-grid { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
 .provider-header-actions { align-items: center; display: flex; flex: none; gap: 10px; }
 .provider-add-button { background: var(--green); border: 0; border-radius: 8px; color: white; cursor: pointer; font-size: 12px; font-weight: 800; padding: 8px 13px; white-space: nowrap; }
 .provider-add-button:hover { filter: brightness(0.95); }

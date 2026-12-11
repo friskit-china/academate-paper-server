@@ -35,7 +35,7 @@ export async function proxyV2ApiRequest(
   const authPath = path.join("/");
   // The compatibility endpoint is private to the bridge. Browser callers request refresh.
   if (authPath === "auth/legacy-exchange") return denied(404, "NOT_FOUND");
-  if (["auth/sessions", "auth/refresh", "auth/registrations", "setup/owner"].includes(authPath)
+  if (["auth/sessions", "auth/refresh", "auth/registrations", "auth/password", "setup/owner"].includes(authPath)
       && method === "POST"
       && (url.search || !isJsonContentType(request.headers.get("content-type")))) {
     return denied(400, "INVALID_AUTH_REQUEST");

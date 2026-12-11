@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 
 import {
   addPaperMapQuestion,
+  changeAccountPassword,
   deletePaperMapQuestion,
   getPaperMapQuestionLibrary,
   getSettingsStatus,
@@ -15,8 +16,12 @@ import {
   type SettingsStatus,
   type PaperMapQuestionLibraryItem,
 } from "../api";
+import { validatePassword } from "../account-validation";
 import { ProtectedLlmCredentialSettings } from "../llm-credential-form";
-import { isDesktopSupervisorAvailable } from "../runtime-capabilities";
+import {
+  isDesktopSupervisorAvailable,
+  isServerOnlyUiRegistered,
+} from "../runtime-capabilities";
 import { useRuntimeCapabilities } from "../runtime-capability-provider";
 
 export default function SettingsPage() {
@@ -38,6 +43,11 @@ export default function SettingsPage() {
   const [editingQuestionDraft, setEditingQuestionDraft] = useState("");
   const [quitPending, setQuitPending] = useState(false);
   const [quitMessage, setQuitMessage] = useState<string | null>(null);
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [passwordSaving, setPasswordSaving] = useState(false);
+  const [passwordError, setPasswordError] = useState<string | null>(null);
+  const [passwordMessage, setPasswordMessage] = useState<string | null>(null);
 
   useEffect(() => {
     void Promise.all([getSettingsStatus(), getPaperMapQuestionLibrary()])
@@ -195,6 +205,34 @@ export default function SettingsPage() {
     }
   }
 
+  async function submitPasswordChange() {
+    setPasswordError(null);
+    setPasswordMessage(null);
+    const validationError = validatePassword(newPassword);
+    if (validationError !== null) {
+      setPasswordError(validationError);
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordError("两次输入的密码不一致。");
+      return;
+    }
+    setPasswordSaving(true);
+    try {
+      await changeAccountPassword({
+        new_password: newPassword,
+        confirm_password: confirmPassword,
+      });
+      setNewPassword("");
+      setConfirmPassword("");
+      setPasswordMessage("密码已更新，其他已登录设备的会话已失效。");
+    } catch (reason) {
+      setPasswordError(reason instanceof Error ? reason.message : "无法更新密码，请稍后重试。");
+    } finally {
+      setPasswordSaving(false);
+    }
+  }
+
   async function quitLocalApplication() {
     if (!window.confirm(
       "Quit AcadeMate Paper? Background imports and other local work will be drained before the application stops.",
@@ -224,7 +262,7 @@ export default function SettingsPage() {
       <header className="page-title">
         <p className="eyebrow">个人配置</p>
         <h1>个人设置</h1>
-        <p>管理当前账号的模型凭据、翻译和辅助修复偏好。</p>
+        <p>管理当前账号的登录密码、模型凭据、翻译和辅助修复偏好。</p>
         <a href="/developer-docs/index.html" rel="noreferrer" target="_blank">开发者 API 文档</a>
       </header>
       {error ? <p className="notice" role="alert">{error}</p> : null}
@@ -244,6 +282,76 @@ export default function SettingsPage() {
             </button>
           </div>
           {quitMessage ? <p role="status">{quitMessage}</p> : null}
+        </section>
+      ) : null}
+      {isServerOnlyUiRegistered(runtimeCapabilities, "login") ? (
+        <section className="settings-card credential-settings-card password-settings-card">
+          <div className="prompt-settings-heading">
+            <div>
+              <strong>修改登录密码</strong>
+              <p>
+                密码需包含 12 至 1024 个字符。保存后当前浏览器保持登录，其他已登录设备的会话将自动失效。
+              </p>
+            </div>
+          </div>
+          <form
+            className="password-settings-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitPasswordChange();
+            }}
+          >
+            <div className="password-settings-grid">
+              <label>
+                <span>设置新密码</span>
+                <input
+                  aria-label="设置新密码"
+                  autoComplete="new-password"
+                  disabled={passwordSaving}
+                  maxLength={1024}
+                  minLength={12}
+                  onChange={(event) => {
+                    setNewPassword(event.target.value);
+                    setPasswordError(null);
+                    setPasswordMessage(null);
+                  }}
+                  type="password"
+                  value={newPassword}
+                />
+              </label>
+              <label>
+                <span>再次输入新密码</span>
+                <input
+                  aria-label="再次输入新密码"
+                  autoComplete="new-password"
+                  disabled={passwordSaving}
+                  maxLength={1024}
+                  minLength={12}
+                  onChange={(event) => {
+                    setConfirmPassword(event.target.value);
+                    setPasswordError(null);
+                    setPasswordMessage(null);
+                  }}
+                  type="password"
+                  value={confirmPassword}
+                />
+              </label>
+            </div>
+            {passwordError ? (
+              <p className="provider-test-result error" role="alert">{passwordError}</p>
+            ) : null}
+            {passwordMessage ? (
+              <p className="provider-test-result ok" role="status">{passwordMessage}</p>
+            ) : null}
+            <div className="prompt-settings-actions">
+              <button
+                disabled={passwordSaving || newPassword.length === 0 || confirmPassword.length === 0}
+                type="submit"
+              >
+                {passwordSaving ? "正在更新…" : "更新密码"}
+              </button>
+            </div>
+          </form>
         </section>
       ) : null}
       <ProtectedLlmCredentialSettings

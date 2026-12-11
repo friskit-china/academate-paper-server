@@ -470,6 +470,19 @@ export async function logoutWebSession(): Promise<void> {
   await parseResponse<void>(await apiFetch(`${API_BASE}/auth/sessions/current`, { method: "DELETE" }));
 }
 
+export async function changeAccountPassword(input: {
+  new_password: string;
+  confirm_password: string;
+}): Promise<WebLoginResult> {
+  return parseResponse(
+    await apiFetch(`${API_BASE}/auth/password`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(input),
+    }),
+  );
+}
+
 export type ManagedUser = {
   id: string;
   username: string;

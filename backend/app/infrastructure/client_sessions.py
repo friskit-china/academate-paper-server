@@ -18,7 +18,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.domain.users import PERSONAL_ACCOUNT, normalized_username
+from app.domain.users import PERSONAL_ACCOUNT, normalized_username, validated_password
 from app.infrastructure.db.client_models import (
     ClientAccessCredentialModel,
     ClientRefreshCredentialModel,
@@ -567,6 +567,61 @@ class ClientSessionService:
                 .values(revoked_at=now)
             )
             session.commit()
+
+    def change_password(
+        self,
+        binding: VerifiedClientSessionBinding,
+        *,
+        new_password: str,
+        now: datetime | None = None,
+    ) -> ClientTokenPair:
+        validated = validated_password(new_password)
+        new_hash = self.password_hasher.hash(validated)
+        now = now or datetime.now(UTC)
+        with self.session_factory() as session:
+            _begin_serialized(session)
+            current_family = self.validate_binding_in_session(
+                session, binding, now, client_kind=binding.client_kind
+            )
+            user = session.get(UserModel, binding.user_id)
+            installation = session.get(InstallationStateModel, "installation")
+            if user is None or user.status != "ACTIVE" or installation is None:
+                raise ClientAuthenticationError("INVALID_CLIENT_SESSION")
+            user.password_hash = new_hash
+            user.auth_generation += 1
+            user.updated_at = now
+            existing_ids = list(
+                session.scalars(
+                    select(ClientSessionModel.id).where(ClientSessionModel.user_id == user.id)
+                )
+            )
+            for session_id in existing_ids:
+                self._revoke_family(session, session_id, now, "PASSWORD_CHANGED")
+            session.execute(
+                update(WebSessionModel)
+                .where(WebSessionModel.user_id == user.id)
+                .values(revoked_at=now)
+            )
+            replacement = ClientSessionModel(
+                id=_new_id(),
+                user_id=user.id,
+                active_workspace_id=current_family.active_workspace_id,
+                client_kind=current_family.client_kind,
+                client_name=current_family.client_name,
+                device_name=current_family.device_name,
+                installation_state_version=installation.state_version,
+                auth_generation=user.auth_generation,
+                created_at=now,
+                last_seen_at=now,
+                expires_at=now + FAMILY_TTL,
+                idle_expires_at=now + IDLE_TTL,
+            )
+            self._active_family(session, replacement, now)
+            session.add(replacement)
+            session.flush()
+            pair, _ = self._issue_pair(session, replacement, 0, now)
+            session.commit()
+            return pair
 
     def list_sessions(
         self,

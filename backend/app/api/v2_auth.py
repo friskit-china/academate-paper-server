@@ -19,6 +19,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from app.api.dependencies import resolve_request_principal, resolve_session_request_principal
 from app.api.v1.auth import WebSessionStatusResponse
 from app.domain.auth import Permission
+from app.domain.users import validated_password
 from app.infrastructure.client_sessions import (
     ACCESS_COOKIE,
     CLIENT_BINDING_SCOPE_KEY,
@@ -70,6 +71,12 @@ class LegacyExchangeRequest(BaseModel):
 class RefreshRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     refresh_token: SecretStr | None = None
+
+
+class ChangePasswordRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    new_password: SecretStr
+    confirm_password: SecretStr
 
 
 class WebTokenResponse(BaseModel):
@@ -552,6 +559,66 @@ def logout(request: Request):
     if request.scope.get(CLIENT_TRANSPORT_SCOPE_KEY) == "web":
         _clear_cookies(response)
     return response
+
+
+@router.post(
+    "/auth/password",
+    response_model=NativeTokenResponse | WebTokenResponse,
+    openapi_extra={
+        "requestBody": {
+            "required": True,
+            "content": {
+                "application/json": {"schema": ChangePasswordRequest.model_json_schema()},
+            },
+        }
+    },
+)
+async def change_password(request: Request):
+    resolve_session_request_principal(request)
+    binding = _binding(request)
+    payload = await _payload(request, ChangePasswordRequest)
+    new_raw = payload.new_password.get_secret_value()
+    confirm_raw = payload.confirm_password.get_secret_value()
+    try:
+        matched = secrets.compare_digest(
+            new_raw.encode("utf-8"),
+            confirm_raw.encode("utf-8"),
+        )
+    except UnicodeError:
+        raise HTTPException(
+            400,
+            detail={
+                "code": "INVALID_PASSWORD",
+                "message": "密码需要 12 至 1024 个字符，且不能包含空字符。",
+            },
+        ) from None
+    if not matched:
+        raise HTTPException(
+            400,
+            detail={
+                "code": "PASSWORD_CONFIRMATION_MISMATCH",
+                "message": "两次输入的密码不一致。",
+            },
+        )
+    try:
+        validated = validated_password(new_raw)
+    except (ValueError, TypeError):
+        raise HTTPException(
+            400,
+            detail={
+                "code": "INVALID_PASSWORD",
+                "message": "密码需要 12 至 1024 个字符，且不能包含空字符。",
+            },
+        ) from None
+    try:
+        pair = await run_in_threadpool(
+            _service(request).change_password,
+            binding,
+            new_password=validated,
+        )
+    except ClientAuthenticationError:
+        raise HTTPException(401, detail={"code": "INVALID_CLIENT_AUTHENTICATION"}) from None
+    return _token_response(request, pair)
 
 
 @router.get("/me/sessions", response_model=DeviceSessionListResponse)
